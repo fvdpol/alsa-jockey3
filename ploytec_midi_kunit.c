@@ -112,7 +112,7 @@ static size_t ploytec_midi_test_expand_stream(struct ploytec_midi_running_status
 			state->has_queued_byte = false;
 			b = state->queued_byte;
 		} else {
-			b = ploytec_midi_running_status_expand(state, in[ii++], NULL);
+			b = ploytec_midi_running_status_expand(state, in[ii++]);
 		}
 
 		if (oi >= out_cap)
@@ -377,12 +377,12 @@ static void ploytec_midi_test_realtime_leaves_state_untouched(struct kunit *test
 	struct ploytec_midi_running_status before;
 
 	/* Establish Running Status. */
-	ploytec_midi_running_status_expand(&state, 0x91, NULL);
-	ploytec_midi_running_status_expand(&state, 0x40, NULL);
+	ploytec_midi_running_status_expand(&state, 0x91);
+	ploytec_midi_running_status_expand(&state, 0x40);
 	before = state;
 
 	for (u8 b = 0xf8; b != 0; b++) {
-		u8 got = ploytec_midi_running_status_expand(&state, b, NULL);
+		u8 got = ploytec_midi_running_status_expand(&state, b);
 
 		KUNIT_EXPECT_EQ_MSG(test, got, b,
 				    "Real-Time byte %#04x was not passed through unchanged", b);
@@ -406,20 +406,20 @@ static void ploytec_midi_test_system_common_clears_running_status(struct kunit *
 	u8 got;
 
 	/* Establish Running Status with a complete Note On message. */
-	ploytec_midi_running_status_expand(&state, 0x92, NULL);
-	ploytec_midi_running_status_expand(&state, 0x40, NULL);
-	ploytec_midi_running_status_expand(&state, 0x60, NULL);
+	ploytec_midi_running_status_expand(&state, 0x92);
+	ploytec_midi_running_status_expand(&state, 0x40);
+	ploytec_midi_running_status_expand(&state, 0x60);
 
 	/* Song Select: one data byte, and it clears Running Status. */
-	got = ploytec_midi_running_status_expand(&state, 0xf3, NULL);
+	got = ploytec_midi_running_status_expand(&state, 0xf3);
 	KUNIT_EXPECT_EQ(test, got, 0xf3);
-	got = ploytec_midi_running_status_expand(&state, 0x02, NULL);
+	got = ploytec_midi_running_status_expand(&state, 0x02);
 	KUNIT_EXPECT_EQ(test, got, 0x02);
 
 	KUNIT_ASSERT_EQ(test, state.running_status, 0);
 
 	/* A bare data byte now has nothing to expand against. */
-	got = ploytec_midi_running_status_expand(&state, 0x55, NULL);
+	got = ploytec_midi_running_status_expand(&state, 0x55);
 	KUNIT_EXPECT_EQ_MSG(test, got, 0x55,
 			    "data byte was expanded even though System Common cleared Running Status");
 	KUNIT_EXPECT_FALSE(test, state.has_queued_byte);
@@ -430,20 +430,20 @@ static void ploytec_midi_test_sysex_clears_running_status(struct kunit *test)
 	struct ploytec_midi_running_status state = { };
 	u8 got;
 
-	ploytec_midi_running_status_expand(&state, 0x93, NULL);
-	ploytec_midi_running_status_expand(&state, 0x40, NULL);
-	ploytec_midi_running_status_expand(&state, 0x60, NULL);
+	ploytec_midi_running_status_expand(&state, 0x93);
+	ploytec_midi_running_status_expand(&state, 0x40);
+	ploytec_midi_running_status_expand(&state, 0x60);
 
-	got = ploytec_midi_running_status_expand(&state, 0xf0, NULL); /* SysEx start */
+	got = ploytec_midi_running_status_expand(&state, 0xf0); /* SysEx start */
 	KUNIT_EXPECT_EQ(test, got, 0xf0);
-	got = ploytec_midi_running_status_expand(&state, 0x7d, NULL); /* payload byte */
+	got = ploytec_midi_running_status_expand(&state, 0x7d); /* payload byte */
 	KUNIT_EXPECT_EQ_MSG(test, got, 0x7d, "SysEx payload byte was not passed through raw");
-	got = ploytec_midi_running_status_expand(&state, 0xf7, NULL); /* SysEx end */
+	got = ploytec_midi_running_status_expand(&state, 0xf7); /* SysEx end */
 	KUNIT_EXPECT_EQ(test, got, 0xf7);
 
 	KUNIT_ASSERT_EQ(test, state.running_status, 0);
 
-	got = ploytec_midi_running_status_expand(&state, 0x55, NULL);
+	got = ploytec_midi_running_status_expand(&state, 0x55);
 	KUNIT_EXPECT_EQ_MSG(test, got, 0x55,
 			    "data byte was expanded even though SysEx cleared Running Status");
 }
@@ -456,7 +456,7 @@ static void ploytec_midi_test_sysex_clears_running_status(struct kunit *test)
 static void ploytec_midi_test_leading_data_byte_passthrough(struct kunit *test)
 {
 	struct ploytec_midi_running_status state = { };
-	u8 got = ploytec_midi_running_status_expand(&state, 0x40, NULL);
+	u8 got = ploytec_midi_running_status_expand(&state, 0x40);
 
 	KUNIT_EXPECT_EQ(test, got, 0x40);
 	KUNIT_EXPECT_FALSE(test, state.has_queued_byte);
