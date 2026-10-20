@@ -1390,15 +1390,21 @@ static void jockey3_silence_out_packet(u8 *buf)
 }
 
 /*
- * Prime a freshly allocated playback buffer so the first URB, which is
- * submitted before any completion handler has run, carries a valid idle
- * packet. The buffer comes from kzalloc(), so the sample area and the
- * trailing gap are already silent.
+ * Fill a playback buffer, at its full allocated width, with idle packets:
+ * silent samples, the MIDI idle byte, the sync byte and a zero gap. The URBs
+ * jockey3_start_urbs() submits carry their buffer as it stands, before any
+ * completion handler has refilled it, so it primes every buffer with this
+ * before each start -- the first one, and every restart after a stop that
+ * killed the ring mid-stream. Otherwise a restart would resend what the
+ * buffers last held: audio of the previous stream, and MIDI bytes already
+ * taken from rawmidi, which would go out a second time or out of order. MIDI
+ * bytes in flight at a stop are lost instead, which is the lesser evil.
  */
-static void jockey3_init_out_packet(u8 *buf)
+static void jockey3_init_out_buf(u8 *buf)
 {
 	int sp;
 
+	memset(buf, 0, JOCKEY3_PLAYBACK_XFER_SIZE);
 	for (sp = 0; sp < JOCKEY3_PLAYBACK_N; sp++) {
 		u8 *sub = buf + sp * PLOYTEC_PKT_SIZE;
 
@@ -1958,6 +1964,10 @@ static int jockey3_start_urbs(struct jockey3_chip *chip, bool warm)
 	 */
 	playback_n_pkts = READ_ONCE(chip->playback.n_pkts);
 	capture_n_pkts = READ_ONCE(chip->capture.n_pkts);
+
+	/* Every URB of the ring is idle here, so its buffer is ours to rewrite */
+	for (i = 0; i < JOCKEY3_N_URBS; i++)
+		jockey3_init_out_buf(chip->playback.bufs[i]);
 
 	for (i = 0; i < JOCKEY3_N_URBS; i++) {
 		chip->playback.urbs[i]->transfer_buffer_length =
@@ -3743,8 +3753,6 @@ static int jockey3_init_playback_urbs(struct jockey3_chip *chip)
 		if (!chip->playback.urbs[i])
 			return -ENOMEM;
 
-		jockey3_init_out_packet(chip->playback.bufs[i]);
-
 		usb_fill_bulk_urb(chip->playback.urbs[i], dev,
 				  usb_sndbulkpipe(dev, PLOYTEC_EP_NUM_PCM_OUT),
 				  chip->playback.bufs[i], JOCKEY3_PLAYBACK_XFER_SIZE,
@@ -4013,7 +4021,7 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	/*
 	 * Default N until the first hw_params() picks a period-tuned value
 	 * (jockey3_pcm_set_n()); matches the width the URB buffers below are
-	 * actually allocated at, and jockey3_init_out_packet() primes.
+	 * actually allocated at, and jockey3_init_out_buf() primes.
 	 */
 	chip->playback.n_shift = ilog2(JOCKEY3_PLAYBACK_N);
 	chip->playback.n_pkts = JOCKEY3_PLAYBACK_N;
