@@ -1423,6 +1423,7 @@ static void jockey3_playback_callback(struct urb *urb)
 	bool period_elapsed = false;
 	bool data_valid = true;
 	bool moved_data = false;
+	bool resubmit;
 	bool active = false;
 	bool stopping;
 	int i, sp, ret;
@@ -1461,6 +1462,13 @@ static void jockey3_playback_callback(struct urb *urb)
 	 */
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
 		submit_pkts = urb_stream->n_pkts;
+		/*
+		 * Whether this URB will go out again, as far as can be told
+		 * now; the resubmit below tests it again. A URB that will not
+		 * must not take MIDI bytes from rawmidi that it never sends.
+		 */
+		resubmit = !urb_stream->stopping &&
+			   urb_stream->consec_errors < JOCKEY3_MAX_URB_ERRORS;
 
 		if (data_valid && urb_stream->consec_errors < JOCKEY3_MAX_URB_ERRORS) {
 			urb_stream->consec_errors = 0;
@@ -1493,7 +1501,7 @@ static void jockey3_playback_callback(struct urb *urb)
 	 * per URB instead of once per packet would silently divide MIDI
 	 * OUT throughput by the chosen N.
 	 */
-	for (sp = 0; sp < submit_pkts; sp++) {
+	for (sp = 0; resubmit && sp < submit_pkts; sp++) {
 		u8 *sub = buf + sp * PLOYTEC_PKT_SIZE;
 
 		sub[PLOYTEC_MIDI_OUT_OFFSET] = jockey3_get_next_midi_out_byte(chip);
