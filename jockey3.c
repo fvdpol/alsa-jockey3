@@ -4272,15 +4272,14 @@ static int jockey3_pre_reset(struct usb_interface *intf)
 }
 
 /*
- * Bring the device back up after a reset: the initialization handshake if
- * @init, then the rate, then the URBs. Caller holds rate_mutex.
+ * Bring the device back up after a reset or a resume: the initialization
+ * handshake if @init, then the rate, then the URBs. Caller holds rate_mutex.
  *
  * Stops at the first EP0 step that fails, since on a device that does not
  * answer each one waits out a full control timeout. The URBs are started
  * regardless: that also arms the watchdog, which is what notices a device
- * that stayed silent and escalates. A device that did not come back from the
- * reset at all is NOTATTACHED and on its way to jockey3_disconnect(), so it
- * gets nothing.
+ * that stayed silent and escalates. A device that did not come back at all
+ * is NOTATTACHED and on its way to jockey3_disconnect(), so it gets nothing.
  *
  * Return: the first error, or 0.
  */
@@ -4380,9 +4379,6 @@ static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 
 static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 {
-	int ret = 0;
-	int err;
-
 	guard(mutex)(&chip->rate_mutex);
 
 	/*
@@ -4392,26 +4388,14 @@ static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 	 */
 	clear_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
 
-	if (reset)
-		ret = jockey3_initialize_ploytec(chip, NULL);
-
-	err = jockey3_set_rate(chip, chip->current_rate, true);
-	if (!ret)
-		ret = err;
-
 	/*
-	 * Start the URBs even when a step above failed, as post_reset() and a
-	 * failed rate change do. The USB core only logs a failed resume and keeps
-	 * the driver bound, so returning early would leave the streams stopped
-	 * and the watchdog disarmed, with nothing left to recover them. Started,
-	 * a ring that stays silent is what the watchdog escalates to a reset.
-	 * The first error is still reported up.
+	 * The same bring-up as after a reset, URBs started even when a step
+	 * fails. The USB core only logs a failed resume and keeps the driver
+	 * bound, so leaving them stopped would leave nothing to recover the
+	 * device; started, a ring that stays silent is what the watchdog
+	 * escalates to a reset. The first error is still reported up.
 	 */
-	err = jockey3_start_urbs(chip, false);
-	jockey3_start_urbs_failed(chip, err, "resume");
-	if (!ret)
-		ret = err;
-	return ret;
+	return jockey3_bring_up(chip, reset, "resume");
 }
 
 static int jockey3_resume(struct usb_interface *intf)
