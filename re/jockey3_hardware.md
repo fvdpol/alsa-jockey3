@@ -50,6 +50,19 @@ Linux driver talks to.
   `DATA[15:0]` = `SDI15..SDI0`, the architecture could carry up to 32 capture
   channels; the Jockey 3 wires three (`SDI0..2`).
 
+- **Open hypothesis (2026-10-21): the ISP1583 bulk streams pace the device,
+  with the ATmega8515 following.** Counter-intuitive, since the ATmega is the
+  part that could control the flow. Evidence so far: with both PCM rings
+  stopped and only the MIDI IN URB on EP 0x83 submitted, the device delivered
+  no MIDI IN at all (`re/on-demand_streaming.md`, gate failed 2026-08-29).
+  That test stopped playback *and* capture, so it does not yet say which ring
+  is needed. Two cheap checks, neither needing driver test hooks: whether the
+  vendor drivers ever leave EP 0x86 unpolled during playback-only use
+  (existing OpenVizsla captures), and a local build that never submits the
+  capture URBs. Note: issue #26 is *not* evidence for this -- there all
+  endpoints were gone and a full USB reset fixed it; capture open only
+  detected the wedge.
+
 ### STM8S207 -- the control surface MCU
 
 - Scans the faders, knobs, buttons and jog wheels, and drives the LEDs.
