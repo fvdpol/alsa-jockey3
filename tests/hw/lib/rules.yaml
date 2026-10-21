@@ -345,6 +345,11 @@ driver_fail:
       jockey3_recover_urb_stream()'s third give-up path: the reset was queued
       but did not run (device suspended or gone, interface unbinding, device
       lock busy) or usb_reset_device() failed. The stream is still dead.
+  - pattern: 'Device not responding after \d+ USB resets; recovery stopped'
+    why: >
+      The ladder's terminal state: JOCKEY3_RECOVERY_MAX_FUTILE_RESETS resets in
+      a row did not bring the device back to steady streaming, so recovery has
+      stopped until an open, a resume or a replug. The device is dead.
   - pattern: 'recovery budget exhausted, not resetting'
     why: >
       jockey3_recover_urb_stream()'s second give-up path: the chip-wide
