@@ -4319,7 +4319,8 @@ static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 
 static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 {
-	int ret;
+	int ret = 0;
+	int err;
 
 	guard(mutex)(&chip->rate_mutex);
 
@@ -4330,28 +4331,26 @@ static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 	 */
 	clear_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
 
-	if (reset) {
+	if (reset)
 		ret = jockey3_initialize_ploytec(chip, NULL);
-		if (ret < 0)
-			return ret;
-	}
 
-	ret = jockey3_set_rate(chip, chip->current_rate, true);
-	if (ret < 0)
-		return ret;
+	err = jockey3_set_rate(chip, chip->current_rate, true);
+	if (!ret)
+		ret = err;
 
 	/*
-	 * Report the failure up: the PM core logs a failed resume, and unlike the
-	 * reset path there is no queued recovery on the way that would pick this
-	 * up on its own.
+	 * Start the URBs even when a step above failed, as post_reset() and a
+	 * failed rate change do. The USB core only logs a failed resume and keeps
+	 * the driver bound, so returning early would leave the streams stopped
+	 * and the watchdog disarmed, with nothing left to recover them. Started,
+	 * a ring that stays silent is what the watchdog escalates to a reset.
+	 * The first error is still reported up.
 	 */
-	ret = jockey3_start_urbs(chip, false);
-	if (ret < 0) {
-		dev_err(&chip->intf0->dev, "Failed to start URBs while restoring device: %d\n",
-			ret);
-		return ret;
-	}
-	return 0;
+	err = jockey3_start_urbs(chip, false);
+	jockey3_start_urbs_failed(chip, err, "resume");
+	if (!ret)
+		ret = err;
+	return ret;
 }
 
 static int jockey3_resume(struct usb_interface *intf)
