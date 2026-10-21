@@ -497,7 +497,9 @@ struct jockey3_pcm_urb_stream {
  * @reset_work: runs the reset jockey3_queue_reset() asks for; see
  *	jockey3_reset_work()
  * @reset_rc: outcome of the last reset @reset_work ran or failed to run, 0 on
- *	success; written before @reset_done is completed and read after it
+ *	success; also set when the device re-enumerated but could not be
+ *	brought up again. Written before @reset_done is completed and read
+ *	after it
  * @watchdog_work: periodic URB liveness check; see jockey3_watchdog_work().
  *	Armed by jockey3_start_urbs() and disarmed by jockey3_stop_urbs(), so it
  *	runs exactly when the URBs are supposed to be flowing -- which, for this
@@ -753,13 +755,17 @@ static void jockey3_reset_work(struct work_struct *work)
 	struct jockey3_chip *chip = container_of(work, struct jockey3_chip, reset_work);
 	int ret;
 
+	/* jockey3_post_reset() overwrites this if bringing the device up failed */
+	chip->reset_rc = 0;
+
 	ret = usb_lock_device_for_reset(chip->dev, chip->intf0);
 	if (!ret) {
 		ret = usb_reset_device(chip->dev);
 		usb_unlock_device(chip->dev);
 	}
 
-	chip->reset_rc = ret;
+	if (ret)
+		chip->reset_rc = ret;
 	clear_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
 	complete_all(&chip->reset_done);
 }
@@ -2780,6 +2786,12 @@ static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int dire
 		return ret;
 
 	if (chip->reset_rc) {
+		if (jockey3_err_device_gone(chip->reset_rc)) {
+			dev_dbg(&chip->intf0->dev,
+				"%s stream: device did not come back from the USB reset (%s)\n",
+				type, context);
+			return -ENODEV;
+		}
 		dev_warn(&chip->intf0->dev,
 			 "%s stream still stalled after URB restart; full USB reset not performed or failed: %d (%s)\n",
 			 type, chip->reset_rc, context);
@@ -4259,31 +4271,67 @@ static int jockey3_pre_reset(struct usb_interface *intf)
 	return 0;
 }
 
+/*
+ * Bring the device back up after a reset: the initialization handshake if
+ * @init, then the rate, then the URBs. Caller holds rate_mutex.
+ *
+ * Stops at the first EP0 step that fails, since on a device that does not
+ * answer each one waits out a full control timeout. The URBs are started
+ * regardless: that also arms the watchdog, which is what notices a device
+ * that stayed silent and escalates. A device that did not come back from the
+ * reset at all is NOTATTACHED and on its way to jockey3_disconnect(), so it
+ * gets nothing.
+ *
+ * Return: the first error, or 0.
+ */
+static int jockey3_bring_up(struct jockey3_chip *chip, bool init, const char *context)
+{
+	u32 hw_rate = 0;
+	int ret = 0;
+	int err;
+
+	lockdep_assert_held(&chip->rate_mutex);
+
+	if (chip->dev->state == USB_STATE_NOTATTACHED)
+		return -ENODEV;
+
+	if (init) {
+		ret = jockey3_initialize_ploytec(chip, NULL);
+
+		/*
+		 * The rate is applied again unconditionally below, as the vendor
+		 * sequence does. This read is a diagnostic only.
+		 */
+		if (!ret && ploytec_get_rate(chip->intf0, chip->xfer_buf,
+					     PLOYTEC_RATE_IDX_DEVICE, &hw_rate) == 0 &&
+		    hw_rate != chip->current_rate)
+			dev_dbg(&chip->intf0->dev, "Rate after %s: HW %u, expected %u\n",
+				context, hw_rate, chip->current_rate);
+	}
+
+	if (!ret)
+		ret = jockey3_set_rate(chip, chip->current_rate, true);
+
+	err = jockey3_start_urbs(chip, false);
+	jockey3_start_urbs_failed(chip, err, context);
+	return ret ?: err;
+}
+
 static int jockey3_post_reset(struct usb_interface *intf)
 {
 	struct jockey3_chip *chip = usb_get_intfdata(intf);
-	u32 hw_rate = 0;
+	int ret;
 
 	if (chip && intf == chip->intf0) {
-		scoped_guard(mutex, &chip->rate_mutex) {
-			jockey3_initialize_ploytec(chip, NULL);
-
-			/*
-			 * Re-apply the rate unconditionally, as the vendor
-			 * sequence does. The read below is a diagnostic only.
-			 */
-			if (ploytec_get_rate(chip->intf0, chip->xfer_buf,
-					     PLOYTEC_RATE_IDX_DEVICE, &hw_rate) == 0 &&
-			    hw_rate != chip->current_rate)
-				dev_dbg(&chip->intf0->dev,
-					"Rate after reset: HW %u, expected %u\n",
-					hw_rate, chip->current_rate);
-
-			jockey3_set_rate(chip, chip->current_rate, true);
-
-			jockey3_start_urbs_failed(chip, jockey3_start_urbs(chip, false),
-						  "a device reset");
-		}
+		/*
+		 * The USB core calls this whatever the reset returned, and a
+		 * reset that re-enumerated fine can still leave a device whose
+		 * firmware does not answer. Record that for the ladder, which
+		 * would otherwise take the reset for a success.
+		 */
+		scoped_guard(mutex, &chip->rate_mutex)
+			ret = jockey3_bring_up(chip, true, "a device reset");
+		chip->reset_rc = ret;
 
 		/*
 		 * A reset this driver queued is finished by jockey3_reset_work(),
@@ -4292,11 +4340,12 @@ static int jockey3_post_reset(struct usb_interface *intf)
 		 * that work's tail before its own reset has run.
 		 */
 		if (current_work() != &chip->reset_work) {
-			chip->reset_rc = 0;
 			clear_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
 			complete_all(&chip->reset_done);
 		}
 	}
+
+	/* Never non-zero: that would have the USB core rebind the interface */
 	return 0;
 }
 
