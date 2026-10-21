@@ -4241,6 +4241,18 @@ static int jockey3_pre_reset(struct usb_interface *intf)
 		if (!jockey3_is_resetting(chip))
 			reinit_completion(&chip->reset_done);
 		set_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
+
+		/*
+		 * The stall ladder reports its own xrun before it queues a
+		 * reset, but one started from outside does not pass through it,
+		 * and running streams would ride out the gap untold. After the
+		 * flag, so a stream that prepares again on the xrun waits for
+		 * the reset to finish; a second report for a reset we queued
+		 * finds no running stream and does nothing.
+		 */
+		jockey3_report_xrun(&chip->playback);
+		jockey3_report_xrun(&chip->capture);
+
 		scoped_guard(mutex, &chip->rate_mutex)
 			jockey3_stop_urbs(chip);
 	}
