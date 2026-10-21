@@ -160,22 +160,31 @@ one when it starts again or a restart ends the stall. The message carries the
 measured age of the stall rather than a fixed threshold, since the threshold
 alone would only bound it to the width of one poll interval.
 
-A device that stays down is retried for as long as it is bound, with backoff:
-the first attempt runs at once, and each further one waits twice as long as the
-one before, up to 30 seconds. Such a device logs a few lines per attempt
-rather than a continuous stream. The backoff starts afresh when the device is
-bound again, and once the stream has run steadily for as long as the next
-wait would be; a stream that comes back only briefly between stalls keeps
-backing off. Opening or re-preparing a PCM stream still attempts recovery at
-once.
+A device that stays down is retried with backoff: the first attempt runs at
+once, and each further one waits twice as long as the one before, up to 30
+seconds. Such a device logs a few lines per attempt rather than a continuous
+stream. The backoff starts afresh when the device is bound again, and once the
+stream has run steadily for as long as the next wait would be; a stream that
+comes back only briefly between stalls keeps backing off. Opening or
+re-preparing a PCM stream still attempts recovery at once.
+
+A reset is the strongest remedy the driver has; it cannot power-cycle the
+device. After three resets in a row that did not bring the device back to
+steady streaming, recovery stops and a single ``dev_err()`` says so. Such a
+device needs to be replugged or power-cycled. Recovery is offered again when a
+PCM or MIDI device is opened, on resume, after a reset started from outside the
+driver, or if the device starts streaming steadily by itself. Re-preparing a
+stream does not re-arm it, since a client retrying a dead stream does that on
+every error.
 
 An idle, unused capture endpoint stalling is the one case the driver
 deliberately tolerates without treating it as a fault: recovery for it is
 deferred to the next capture open, as described above, so it can persist
 indefinitely with nothing wrong. Every other persistent stall means recovery
-did not succeed, and the ``dev_err()`` logged for an exhausted retry budget
-or a stream still dead after a reset, or the ``dev_warn()`` for a reset that
-could not be performed, should already explain why.
+did not succeed, and the ``dev_err()`` logged for an exhausted retry budget,
+a stream still dead after a reset or recovery that has stopped, or the
+``dev_warn()`` for a reset that could not be performed, should already explain
+why.
 
 Module parameters
 =================

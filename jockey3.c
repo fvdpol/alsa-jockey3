@@ -334,6 +334,17 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
 #define JOCKEY3_RECOVERY_WINDOW_MS	60000
 
 /*
+ * Resets in a row that did not bring the device back to steady streaming,
+ * after which recovery stops altogether. The budget above only spaces resets
+ * out; without this a device whose firmware no longer answers would be reset
+ * a few times a minute for as long as it stays plugged in, each reset waiting
+ * out control timeouts under the device lock. Only a replug or power cycle
+ * helps such a device. Recovery is offered again when something starts using
+ * it -- see jockey3_recovery_rearm() -- or when it starts streaming by itself.
+ */
+#define JOCKEY3_RECOVERY_MAX_FUTILE_RESETS	3
+
+/*
  * Grace period for a PCM direction to reach steady streaming after its URB
  * ring is (re)started, in milliseconds. Sized well above the worst measured
  * restart latency rather than tuned close to it: the error cost is
@@ -512,6 +523,9 @@ struct jockey3_pcm_urb_stream {
  *	stuck or negative budget.
  * @recovery_window_start: ktime the current budget window opened; 0 before
  *	the first attempt. See JOCKEY3_RECOVERY_WINDOW_MS.
+ * @futile_resets: resets queued since the device last streamed steadily; at
+ *	JOCKEY3_RECOVERY_MAX_FUTILE_RESETS recovery stops, one above it once that
+ *	has been logged. Cleared by jockey3_recovery_rearm().
  * @recovery_in_progress: one jockey3_recover_urb_stream() ladder running at a
  *	time, chip-wide rather than per-direction for the same reason
  *	@recovery_attempts is chip-wide: jockey3_stop_urbs()/jockey3_start_urbs()
@@ -565,6 +579,7 @@ struct jockey3_chip {
 	struct delayed_work watchdog_work;
 	atomic_t recovery_attempts;
 	atomic64_t recovery_window_start;
+	atomic_t futile_resets;
 	atomic_t recovery_in_progress;
 	bool warm_start;	/* set by jockey3_start_urbs(): warm vs cold, for dev_dbg() only */
 
@@ -811,6 +826,18 @@ static bool jockey3_recovery_budget_take(struct jockey3_chip *chip)
 	}
 
 	return atomic_inc_return(&chip->recovery_attempts) <= JOCKEY3_RECOVERY_MAX_ATTEMPTS;
+}
+
+/*
+ * Offer recovery again after JOCKEY3_RECOVERY_MAX_FUTILE_RESETS stopped it: on
+ * steady streaming, on a PCM or rawmidi open, on resume and after a reset
+ * started from outside the driver. Not on a PCM prepare, which a client
+ * looping on a dead stream issues on every xrun and would turn back into an
+ * endless string of resets.
+ */
+static void jockey3_recovery_rearm(struct jockey3_chip *chip)
+{
+	atomic_set(&chip->futile_resets, 0);
 }
 
 static inline struct jockey3_pcm_urb_stream *jockey3_get_pcm_urb_stream(struct jockey3_chip *chip,
@@ -2462,6 +2489,7 @@ static void jockey3_watchdog_check(struct jockey3_chip *chip, const int directio
 			   (u64)urb_stream->retry_backoff_ms * NSEC_PER_MSEC) {
 			urb_stream->retry_backoff_ms = JOCKEY3_WATCHDOG_RETRY_MIN_MS;
 			atomic64_set(&urb_stream->retry_at, 0);
+			jockey3_recovery_rearm(chip);
 		}
 		return;
 	}
@@ -2775,6 +2803,7 @@ static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int dire
 		 "%s stream still stalled after URB restart; queuing full USB reset (%s), attempt %d/%d in window\n",
 		 type, context, atomic_read(&chip->recovery_attempts),
 		 JOCKEY3_RECOVERY_MAX_ATTEMPTS);
+	atomic_inc(&chip->futile_resets);
 	jockey3_queue_reset(chip);
 
 	/*
@@ -2860,6 +2889,16 @@ static int jockey3_recover_urb_stream(struct jockey3_chip *chip, const int direc
 
 	if (jockey3_check_urb_stream_alive(urb_stream))
 		return 0;
+
+	if (atomic_read(&chip->futile_resets) >= JOCKEY3_RECOVERY_MAX_FUTILE_RESETS) {
+		if (atomic_cmpxchg(&chip->futile_resets, JOCKEY3_RECOVERY_MAX_FUTILE_RESETS,
+				   JOCKEY3_RECOVERY_MAX_FUTILE_RESETS + 1) ==
+		    JOCKEY3_RECOVERY_MAX_FUTILE_RESETS)
+			dev_err(&chip->intf0->dev,
+				"Device not responding after %d USB resets; recovery stopped until it is opened again, resumed or replugged\n",
+				JOCKEY3_RECOVERY_MAX_FUTILE_RESETS);
+		return 0;
+	}
 
 	if (atomic_cmpxchg(&chip->recovery_in_progress, 0, 1) != 0) {
 		dev_dbg(&chip->intf0->dev,
@@ -2951,6 +2990,8 @@ static int jockey3_pcm_open(struct snd_pcm_substream *substream)
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
+
+	jockey3_recovery_rearm(chip);
 
 	runtime->hw = substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
 		      jockey3_pcm_hw_playback : jockey3_pcm_hw_capture;
@@ -3517,6 +3558,8 @@ static int jockey3_midi_in_open(struct snd_rawmidi_substream *substream)
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
+
+	jockey3_recovery_rearm(chip);
 	return 0;
 }
 
@@ -3551,6 +3594,8 @@ static int jockey3_midi_out_open(struct snd_rawmidi_substream *substream)
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
+
+	jockey3_recovery_rearm(chip);
 
 	/*
 	 * Start every session from a clean Running Status state: a writer that
@@ -4339,6 +4384,7 @@ static int jockey3_post_reset(struct usb_interface *intf)
 		 * that work's tail before its own reset has run.
 		 */
 		if (current_work() != &chip->reset_work) {
+			jockey3_recovery_rearm(chip);
 			clear_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
 			complete_all(&chip->reset_done);
 		}
@@ -4387,6 +4433,7 @@ static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 	 * it needs this same mutex to restart anything.
 	 */
 	clear_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
+	jockey3_recovery_rearm(chip);
 
 	/*
 	 * The same bring-up as after a reset, URBs started even when a step
