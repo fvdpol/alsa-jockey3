@@ -1738,6 +1738,12 @@ static bool jockey3_stream_is_open(struct jockey3_chip *chip, const int directio
  * round_jiffies_relative(), which rounds to whole seconds -- right for a
  * multi-second watchdog_timeo, two orders of magnitude too coarse here.
  *
+ * mod_delayed_work() rather than queue_delayed_work(), which leaves a pending
+ * tick alone: the delay is computed from the current state, so it is always
+ * the one to keep. Otherwise the one-second tick armed while nothing was open
+ * would hold off the first check of a stream that has just been prepared, and
+ * a restart could not pull in a tick armed before it.
+ *
  * system_long_wq rather than system_wq: the tick is cheap, but
  * jockey3_watchdog_check() may call jockey3_recover_urb_stream(), which blocks
  * for seconds, and system_wq items are expected to be short.
@@ -1752,7 +1758,7 @@ static void jockey3_watchdog_arm(struct jockey3_chip *chip)
 	if (capture_open)
 		delay_ms = min(delay_ms, jockey3_watchdog_next_delay_ms(chip, &chip->capture));
 
-	queue_delayed_work(system_long_wq, &chip->watchdog_work, msecs_to_jiffies(delay_ms));
+	mod_delayed_work(system_long_wq, &chip->watchdog_work, msecs_to_jiffies(delay_ms));
 }
 
 /**
@@ -3262,6 +3268,9 @@ static int jockey3_pcm_prepare(struct snd_pcm_substream *substream)
 		urb_stream->dma_off = 0;
 		urb_stream->period_off = 0;
 	}
+
+	/* The stream is about to run: move the tick to its deadline */
+	jockey3_watchdog_arm(chip);
 	return 0;
 }
 
