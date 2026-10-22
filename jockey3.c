@@ -1739,10 +1739,14 @@ static bool jockey3_stream_is_open(struct jockey3_chip *chip, const int directio
  * multi-second watchdog_timeo, two orders of magnitude too coarse here.
  *
  * mod_delayed_work() rather than queue_delayed_work(), which leaves a pending
- * tick alone: the delay is computed from the current state, so it is always
+ * tick alone: the delay is computed from the current state, so the newest is
  * the one to keep. Otherwise the one-second tick armed while nothing was open
  * would hold off the first check of a stream that has just been prepared, and
- * a restart could not pull in a tick armed before it.
+ * a restart could not pull in a tick armed before it. Mostly the delay runs
+ * to a fixed deadline and re-arming does not move it. Only the floor for a
+ * stall nothing holds off is counted from now, and the callers that could
+ * push it out are a restart and a prepare, each of which first spends a start
+ * grace on that stall.
  *
  * system_long_wq rather than system_wq: the tick is cheap, but
  * jockey3_watchdog_check() may call jockey3_recover_urb_stream(), which blocks
