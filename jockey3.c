@@ -4521,15 +4521,17 @@ static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 		set_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
 
 		/*
-		 * Finish a ladder in flight before the device goes down. Cut
-		 * short by the flag, it ends quickly, but left alone it could
-		 * reach its reset step after resume has cleared the flag again
-		 * and reset the device while it resumes. The sync cancel waits
-		 * for a running tick, the ladder it may be running included,
-		 * and keeps it from requeueing itself; the wait covers a
-		 * ladder run from a PCM ioctl. Both before rate_mutex, which
-		 * must not be held across either. A timeout is logged, and
-		 * suspend goes ahead regardless.
+		 * Finish a ladder in flight before the device goes down. The
+		 * flag cuts its start grace short, and a reset it is already
+		 * waiting for cannot get the device lock the PM core holds
+		 * here, so it ends within the one-second reset wait. Left
+		 * alone it could reach its reset step after resume has cleared
+		 * the flag again and reset the device while it resumes. The
+		 * sync cancel waits for a running tick, the ladder it may be
+		 * running included, and keeps it from requeueing itself; the
+		 * wait covers a ladder run from a PCM ioctl. Both before
+		 * rate_mutex, which must not be held across either. A timeout
+		 * is logged, and suspend goes ahead regardless.
 		 */
 		cancel_delayed_work_sync(&chip->watchdog_work);
 		jockey3_wait_for_recovery(chip, &waited);
