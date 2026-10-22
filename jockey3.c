@@ -174,8 +174,8 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * from inside rate_mutex, so it disarms with the non-sync
  * cancel_delayed_work(), which is safe under any lock; a tick that is already
  * running when the cancel lands re-reads 'stopping' and does nothing. The sync
- * form appears only in jockey3_disconnect(), in probe's error path and in
- * jockey3_free_resources(), none of which holds a mutex across it.
+ * form appears only in jockey3_disconnect(), jockey3_suspend(), probe's error
+ * path and jockey3_free_resources(), none of which holds a mutex across it.
  *
  * Because that disarm does not wait, a tick can be parked on rate_mutex while
  * jockey3_suspend() or jockey3_pre_reset() takes the device down, then wake to
@@ -2566,12 +2566,11 @@ static void jockey3_watchdog_work(struct work_struct *work)
 						 struct jockey3_chip, watchdog_work);
 
 	/*
-	 * Suspend as well as teardown: jockey3_stop_urbs() disarms with the
-	 * non-sync cancel_delayed_work(), which leaves a tick that is already
-	 * running to finish. Without this it would requeue itself and keep
-	 * ticking for the whole suspend, for no purpose -- every check below
-	 * bails out on the suspended flag anyway. Resume re-arms via
-	 * jockey3_start_urbs().
+	 * Suspend as well as teardown. jockey3_suspend() waits for a running
+	 * tick and stops it requeueing, but jockey3_pcm_prepare() can still
+	 * arm one on a suspended device, which must not then keep ticking for
+	 * the whole suspend -- every check below bails out on the suspended
+	 * flag anyway. Resume re-arms via jockey3_start_urbs().
 	 */
 	if (jockey3_is_disconnected(chip) || jockey3_is_suspended(chip))
 		return;
@@ -4505,6 +4504,7 @@ static int jockey3_post_reset(struct usb_interface *intf)
 static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 {
 	struct jockey3_chip *chip = usb_get_intfdata(intf);
+	bool waited;
 
 	if (chip && intf == chip->intf0) {
 		dev_dbg(&intf->dev, "USB suspend, stopping URBs\n");
@@ -4515,6 +4515,20 @@ static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 		 * restarting the ring. See jockey3_recover_urb_stream().
 		 */
 		set_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
+
+		/*
+		 * Finish a ladder in flight before the device goes down. Cut
+		 * short by the flag, it ends quickly, but left alone it could
+		 * reach its reset step after resume has cleared the flag again
+		 * and reset the device while it resumes. The sync cancel waits
+		 * for a running tick, the ladder it may be running included,
+		 * and keeps it from requeueing itself; the wait covers a
+		 * ladder run from a PCM ioctl. Both before rate_mutex, which
+		 * must not be held across either. A timeout is logged, and
+		 * suspend goes ahead regardless.
+		 */
+		cancel_delayed_work_sync(&chip->watchdog_work);
+		jockey3_wait_for_recovery(chip, &waited);
 
 		/* Notify ALSA core to transition state and unblock userspace */
 		if (chip->pcm)
