@@ -2873,9 +2873,9 @@ static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int dire
  *
  * Return: 0 if the direction is confirmed alive, recovery gave up and logged
  * why (still non-fatal to the caller), or a concurrent call already had this
- * in hand, which jockey3_pcm_prepare() then waits out; -ENODEV if the
- * device is gone; or -EAGAIN if a reset was queued but did not complete in
- * time.
+ * in hand, which jockey3_pcm_prepare() and jockey3_pcm_hw_params() then
+ * wait out; -ENODEV if the device is gone; or -EAGAIN if a reset was queued
+ * but did not complete in time.
  */
 static int jockey3_recover_urb_stream(struct jockey3_chip *chip, const int direction,
 				      const char *context)
@@ -3490,6 +3490,7 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 	unsigned int rate = params_rate(hw_params);
 	bool playback_alive, capture_alive, capture_open;
 	bool rate_changed = false;
+	bool waited;
 	unsigned int grace;
 	int ret = 0;
 
@@ -3508,6 +3509,18 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 	 * same reason.
 	 */
 	ret = jockey3_wait_for_reset_completion(chip);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * Nor while a recovery ladder runs. One in its start grace has dropped
+	 * rate_mutex, and a rate change stopping the URBs under it makes the
+	 * ladder's health check fail and escalate to a USB reset nothing
+	 * needed. Before the device lock below, which a ladder's queued reset
+	 * needs. A ladder that starts after this wait is not excluded; that
+	 * would take turning its flag into a lock.
+	 */
+	ret = jockey3_wait_for_recovery(chip, &waited);
 	if (ret < 0)
 		return ret;
 
@@ -3548,7 +3561,7 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 	 *
 	 * Outside rate_mutex, because an escalated reset needs pre_reset() and
 	 * post_reset() to take it. Playback goes first: if both died, its
-	 * restart of the shared ring makes the capture call a no-op.
+	 * restart of the shared ring normally brings capture back as well.
 	 *
 	 * Start grace -- a rate change reprograms the endpoints over EP0.
 	 */
@@ -3569,12 +3582,37 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 							 "rate change");
 			if (ret < 0)
 				return ret;
+
+			/*
+			 * A ladder already running elsewhere makes the call above
+			 * decline, so wait for it as prepare does. A timeout is
+			 * logged but not returned: the rate is set by now, and
+			 * the next prepare waits again.
+			 */
+			ret = jockey3_wait_for_recovery(chip, &waited);
+			if (ret == -ENODEV)
+				return ret;
 		}
+
+		/*
+		 * Capture was sampled before playback's ladder restarted the
+		 * shared ring. Moments after a restart, the instantaneous check
+		 * a ladder starts with can still read a capture stream that is
+		 * coming up as dead, and run a second ladder for it.
+		 */
+		if (!playback_alive && !capture_alive && capture_open)
+			capture_alive = jockey3_wait_urb_stream_started(chip,
+									SNDRV_PCM_STREAM_CAPTURE,
+									grace, false, true);
 
 		if (!capture_alive && capture_open) {
 			ret = jockey3_recover_urb_stream(chip, SNDRV_PCM_STREAM_CAPTURE,
 							 "rate change");
 			if (ret < 0)
+				return ret;
+
+			ret = jockey3_wait_for_recovery(chip, &waited);
+			if (ret == -ENODEV)
 				return ret;
 		}
 	} else {
