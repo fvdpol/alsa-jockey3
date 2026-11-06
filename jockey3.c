@@ -2339,6 +2339,24 @@ static void jockey3_watchdog_back_off(struct jockey3_pcm_urb_stream *urb_stream)
 					   JOCKEY3_WATCHDOG_RETRY_MAX_MS);
 }
 
+/*
+ * Whether @direction has yet to stream steadily through the hold its last
+ * ladder imposed, counting only a direction the watchdog recovers at all:
+ * Playback always, Capture only while open. See jockey3_watchdog_check().
+ */
+static bool jockey3_watchdog_retry_pending(struct jockey3_chip *chip, const int direction)
+{
+	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
+
+	if (!atomic64_read(&urb_stream->retry_at))
+		return false;
+	if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+		return true;
+
+	guard(spinlock_irqsave)(&urb_stream->lock);
+	return urb_stream->substream;
+}
+
 /**
  * jockey3_watchdog_check() - one direction's share of a watchdog tick
  * @chip: driver state
@@ -2491,6 +2509,13 @@ static void jockey3_watchdog_check(struct jockey3_chip *chip, const int directio
 	 * restart and then stalls again would otherwise reset it every round
 	 * and be retried at the pace of the start grace. Anything short of
 	 * steady streaming, a restart included, ends the run.
+	 *
+	 * The futile-reset count is the device's, so it is cleared only once
+	 * the other direction has got through its hold as well. Playback keeps
+	 * streaming through a Capture wedge, and from its own run alone it
+	 * would clear the count inside Capture's much longer hold: first once
+	 * recovery has stopped, then after every reset that follows, so a
+	 * wedged Capture would be reset at its backoff cap for good.
 	 */
 	if (!stalled && threshold_ms == JOCKEY3_WATCHDOG_STALL_MS) {
 		if (!urb_stream->steady_since) {
@@ -2499,7 +2524,11 @@ static void jockey3_watchdog_check(struct jockey3_chip *chip, const int directio
 			   (u64)urb_stream->retry_backoff_ms * NSEC_PER_MSEC) {
 			urb_stream->retry_backoff_ms = JOCKEY3_WATCHDOG_RETRY_MIN_MS;
 			atomic64_set(&urb_stream->retry_at, 0);
-			jockey3_recovery_rearm(chip);
+			if (!jockey3_watchdog_retry_pending(chip,
+							    direction == SNDRV_PCM_STREAM_PLAYBACK ?
+							    SNDRV_PCM_STREAM_CAPTURE :
+							    SNDRV_PCM_STREAM_PLAYBACK))
+				jockey3_recovery_rearm(chip);
 		}
 		return;
 	}
