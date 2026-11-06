@@ -2827,7 +2827,8 @@ static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int dire
 		dev_dbg(&chip->intf0->dev,
 			"%s stream still stalled after URB restart, but the device is down; not resetting (%s)\n",
 			type, context);
-		return -ENODEV;
+		/* Suspended is not gone: the resume path restarts the ring */
+		return jockey3_is_disconnected(chip) ? -ENODEV : 0;
 	}
 
 	if (!jockey3_recovery_budget_take(chip)) {
@@ -2865,14 +2866,15 @@ static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int dire
 		return 0;
 	}
 
+	/* A wait that a suspend cut short says nothing about the hardware */
 	grace = jockey3_start_grace_ms();
-	if (!jockey3_wait_urb_stream_started(chip, direction, grace, false, true))
+	if (jockey3_wait_urb_stream_started(chip, direction, grace, false, true))
+		dev_dbg(&chip->intf0->dev,
+			"%s stream recovered after full USB reset (%s)\n", type, context);
+	else if (!jockey3_is_suspended(chip))
 		dev_err(&chip->intf0->dev,
 			"%s stream still stalled after full USB reset; hardware may need power-cycling (%s)\n",
 			type, context);
-	else
-		dev_dbg(&chip->intf0->dev,
-			"%s stream recovered after full USB reset (%s)\n", type, context);
 
 	return 0;
 }
@@ -2910,10 +2912,11 @@ static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int dire
  * times a second, and the budget bounds resets, not log lines.
  *
  * Return: 0 if the direction is confirmed alive, recovery gave up and logged
- * why (still non-fatal to the caller), or a concurrent call already had this
+ * why (still non-fatal to the caller), a concurrent call already had this
  * in hand, which jockey3_pcm_prepare() and jockey3_pcm_hw_params() then
- * wait out; -ENODEV if the device is gone; or -EAGAIN if a reset was queued
- * but did not complete in time.
+ * wait out, or the device is suspended and resume restarts the ring; -ENODEV
+ * if the device is gone; or -EAGAIN if a reset was queued but did not
+ * complete in time.
  */
 static int jockey3_recover_urb_stream(struct jockey3_chip *chip, const int direction,
 				      const char *context)
@@ -2924,6 +2927,14 @@ static int jockey3_recover_urb_stream(struct jockey3_chip *chip, const int direc
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
+
+	/*
+	 * jockey3_wait_urb_stream_started() gives up on a suspended device, so
+	 * a caller can arrive here having confirmed a "stall" that is only the
+	 * suspend. Nothing to recover: resume restarts the ring.
+	 */
+	if (jockey3_is_suspended(chip))
+		return 0;
 
 	if (jockey3_check_urb_stream_alive(urb_stream))
 		return 0;
@@ -4550,6 +4561,15 @@ static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 		set_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
 
 		/*
+		 * Holds every PCM ioctl from here on in the ALSA core's
+		 * snd_power_wait() until jockey3_restore_device() sets D0, so
+		 * none of them reaches the hardware, or a recovery ladder, while
+		 * it is down. This driver does no autosuspend, so every suspend
+		 * here is a system one.
+		 */
+		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D3hot);
+
+		/*
 		 * Finish a ladder in flight before the device goes down. The
 		 * flag cuts its start grace short, and a reset it is already
 		 * waiting for cannot get the device lock the PM core holds
@@ -4582,24 +4602,36 @@ static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 
 static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 {
-	guard(mutex)(&chip->rate_mutex);
+	int ret;
+
+	scoped_guard(mutex, &chip->rate_mutex) {
+		/*
+		 * Cleared under the mutex, before the restart below that
+		 * jockey3_recover_urb_stream() defers to. A tick cannot slip in
+		 * between: it needs this same mutex to restart anything.
+		 */
+		clear_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
+		jockey3_recovery_rearm(chip);
+
+		/*
+		 * The same bring-up as after a reset, URBs started even when a
+		 * step fails. The USB core only logs a failed resume and keeps
+		 * the driver bound, so leaving them stopped would leave nothing
+		 * to recover the device; started, a ring that stays silent is
+		 * what the watchdog escalates to a reset. The first error is
+		 * still reported up.
+		 */
+		ret = jockey3_bring_up(chip, reset, "resume");
+	}
 
 	/*
-	 * Cleared under the mutex, before the restart below that
-	 * jockey3_recover_urb_stream() defers to. A tick cannot slip in between:
-	 * it needs this same mutex to restart anything.
+	 * Releases the PCM ioctls jockey3_suspend() held, once the ring is
+	 * back. Whatever the bring-up returned, for the same reason the URBs
+	 * are started regardless: left in D3hot, every PCM ioctl on the card
+	 * would block until it is unplugged.
 	 */
-	clear_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
-	jockey3_recovery_rearm(chip);
-
-	/*
-	 * The same bring-up as after a reset, URBs started even when a step
-	 * fails. The USB core only logs a failed resume and keeps the driver
-	 * bound, so leaving them stopped would leave nothing to recover the
-	 * device; started, a ring that stays silent is what the watchdog
-	 * escalates to a reset. The first error is still reported up.
-	 */
-	return jockey3_bring_up(chip, reset, "resume");
+	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
+	return ret;
 }
 
 static int jockey3_resume(struct usb_interface *intf)
