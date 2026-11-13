@@ -16,11 +16,8 @@
 #include <linux/jiffies.h>
 #include <linux/bitops.h>
 #include <linux/log2.h>
-#include <linux/timekeeping.h>
-#include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
-#include <linux/wait_bit.h>
 #include <linux/workqueue.h>
 #include <linux/cleanup.h>
 #include <sound/core.h>
@@ -96,15 +93,11 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * copied to) an ALSA buffer.
  *
  * A sample-rate change requires tearing the URBs down, reprogramming the
- * device over EP0, and starting them again. jockey3_pcm_hw_params() checks
- * URB liveness on both directions afterward and recovers if either did not
- * restart; see the comment there for what that covers and why.
+ * device over EP0, and starting them again; see jockey3_pcm_change_rate().
  *
- * A stall can also be found and recovered mid-stream, with no rate change or
- * PCM ioctl involved: jockey3_watchdog_work() polls URB liveness for the
- * device's whole lifetime and calls the same recovery ladder directly on a
- * stall, with backoff while it lasts. See jockey3_watchdog_check() and
- * jockey3_watchdog_arm().
+ * For the same reason a direction that stops completing URBs is a fault
+ * whenever it happens. jockey3_stall_work() looks for that once a second and
+ * reports it. It does not try to bring the device back.
  */
 
 /**
@@ -123,9 +116,8 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  *
  * - jockey3_disconnect(), for whichever interface goes first, does everything
  *   that must happen while the device is still there: latch
- *   JOCKEY3_FLAG_DISCONNECTED, release anyone waiting on a reset, stop the
- *   watchdog, kill the URBs, release the other interface, and hand the card to
- *   snd_card_free_when_closed().
+ *   JOCKEY3_FLAG_DISCONNECTED, kill the URBs, release the other interface, and
+ *   hand the card to snd_card_free_when_closed().
  *
  * - jockey3_card_free(), reached through card->private_free once the last file
  *   descriptor is closed, frees the buffers and URBs, destroys rate_mutex and
@@ -158,6 +150,14 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * needs more than one takes them in sequence, not nested. rate_mutex is never
  * taken from atomic context.
  *
+ * rate_mutex covers the hardware rate and every stop and start of the URB
+ * rings once the card is registered. jockey3_pcm_hw_params() takes the USB
+ * device lock outside it; see there.
+ *
+ * jockey3_stall_work() takes the leaf spinlocks and the ALSA stream lock but
+ * never rate_mutex, which is what lets jockey3_stop_urbs() wait for it with
+ * the mutex held.
+ *
  * Against the ALSA core the order is::
  *
  *     snd_pcm_stream_lock  ->  playback.lock / capture.lock
@@ -168,40 +168,6 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  *
  * .trigger and .pointer are called by the core with the stream lock held and
  * interrupts disabled, so neither may sleep.
- *
- * The watchdog work item adds one rule: rate_mutex must never be held across
- * cancel_delayed_work_sync(&chip->watchdog_work). jockey3_stop_urbs() is called
- * from inside rate_mutex, so it disarms with the non-sync
- * cancel_delayed_work(), which is safe under any lock; a tick that is already
- * running when the cancel lands re-reads 'stopping' and does nothing. The sync
- * form appears only in jockey3_disconnect(), jockey3_suspend(), probe's error
- * path and jockey3_free_resources(), none of which holds a mutex across it.
- *
- * Because that disarm does not wait, a tick can be parked on rate_mutex while
- * jockey3_suspend() or jockey3_pre_reset() takes the device down, then wake to
- * the timestamps they zeroed and read the stream as stalled. So
- * jockey3_recover_urb_stream() re-tests DISCONNECTED, SUSPENDED and RESETTING
- * under the mutex and leaves the restart to whichever path is bringing the
- * device back.
- *
- * jockey3_watchdog_work() itself may call jockey3_recover_urb_stream(),
- * which takes rate_mutex and calls jockey3_stop_urbs() -- i.e. the watchdog's
- * own tick disarming itself via the non-sync cancel above, which is exactly
- * the safe case: it never blocks and does not affect the tick already
- * running. It may also queue a full USB reset; that reset runs on system_wq
- * (chip->reset_work, see jockey3_reset_work()), never system_long_wq where
- * the watchdog runs, so the two cannot serialize behind
- * one another, and rate_mutex is dropped before the wait for it, letting
- * jockey3_pre_reset()/jockey3_post_reset() take the mutex themselves to
- * complete.
- *
- * This also means jockey3_recover_urb_stream() can be entered from two
- * independent contexts (the watchdog, and a PCM ioctl) for what turns out to
- * be the same stall. rate_mutex alone does not prevent both from running
- * their stop/start-or-reset sequence concurrently, since neither holds it for
- * the whole ladder -- chip->recovery_in_progress (atomic_cmpxchg(), not a
- * lock, since the second caller must decline rather than block) is what
- * makes only one such ladder run at a time; see its doc comment.
  */
 
 #define JOCKEY3_N_URBS 8
@@ -237,138 +203,11 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
 #define JOCKEY3_PLAYBACK_XFER_SIZE	(JOCKEY3_PLAYBACK_N * PLOYTEC_PKT_SIZE)
 #define JOCKEY3_CAPTURE_XFER_SIZE	(JOCKEY3_CAPTURE_N * PLOYTEC_PKT_SIZE)
 
-/*
- * jockey3_check_urb_stream_alive()'s liveness window, per direction, scaled
- * by that direction's own live N (struct jockey3_pcm_urb_stream's @n_shift):
- * the worst-case URB span scales linearly with N (N packet intervals instead
- * of one), so scaling the window the same way keeps the same margin against
- * it at any N instead of eating into a fixed margin as N grows. N is always a
- * power of two (jockey3_pcm_hw_params() only ever derives one), so this is a
- * shift rather than a multiply.
- */
-#define JOCKEY3_LIVENESS_WINDOW_NS(shift)	((u64)NSEC_PER_MSEC << (shift))
-
 /* Consecutive URB transport errors tolerated before a direction is given up on */
 #define JOCKEY3_MAX_URB_ERRORS 8
 
-/*
- * URB liveness watchdog.
- *
- * A healthy stream completes one URB every @n_pkts packet intervals, and a
- * packet is 226.8 us at 44100 Hz down to 83.3 us at 96000 Hz. So
- * JOCKEY3_WATCHDOG_STALL_MS of silence is many consecutive missed URBs at any
- * supported rate and N -- more than scheduling delay or bus contention
- * produces on a device that is still streaming.
- *
- * The threshold is sized against ALSA core's own stall timeout
- * (wait_for_avail() in sound/core/pcm_lib.c, roughly buffer_size * 1100 / rate
- * ms), because jockey3_watchdog_check() recovers on this signal and needs
- * headroom to succeed before the core returns -EIO to userspace itself.
- * Contrast jockey3_check_urb_stream_alive()'s 1 ms window, which is sampled
- * repeatedly inside a start grace and need only answer "anything just now?".
- *
- * jockey3_watchdog_arm() self-reschedules from the nearer of the two
- * directions' deadlines, as dev_watchdog() does in net/sched/sch_generic.c.
- * JOCKEY3_WATCHDOG_POLL_MS is the ceiling, used before either direction has
- * started; JOCKEY3_WATCHDOG_MIN_POLL_MS the floor, so a confirmed stall is
- * rechecked tightly rather than waiting out a stale window -- unless the
- * recovery backoff below holds the next attempt off anyway.
- */
-#define JOCKEY3_WATCHDOG_POLL_MS	1000
-#define JOCKEY3_WATCHDOG_MIN_POLL_MS	10
-#define JOCKEY3_WATCHDOG_STALL_MS	20
-/*
- * Backoff between the recovery ladders the watchdog starts for one stall: the
- * first runs at once, each later one waits twice as long as the one before,
- * up to the cap. A device that stays down is then retried a couple of times a
- * minute rather than every few hundred milliseconds for as long as it is
- * plugged in. It starts afresh at probe, so after a replug or rebind, and once
- * a direction has streamed steadily for as long as the hold it would impose
- * next: a stream that comes back for only a moment between stalls keeps
- * backing off. Ladders a PCM ioctl starts are not gated, so opening or
- * re-preparing a stream still tries at once.
- */
-#define JOCKEY3_WATCHDOG_RETRY_MIN_MS	500
-#define JOCKEY3_WATCHDOG_RETRY_MAX_MS	30000
-/*
- * Bounds and evidence thresholds for the "has this direction reached steady
- * streaming yet" checks that run over the window from jockey3_start_urbs()
- * until the device is proven alive -- distinct from JOCKEY3_WATCHDOG_STALL_MS,
- * which governs silence between two completions on an already-established
- * stream. The grace duration itself is the runtime-tunable start_grace_ms
- * (see its comment near the top of the file); these clamp a bad write and
- * gate what counts as real streaming.
- *
- * JOCKEY3_GRACE_MS_MIN is deliberately well above JOCKEY3_WATCHDOG_STALL_MS: a
- * grace at the stall threshold escalates on scheduling jitter by construction.
- *
- * JOCKEY3_HEALTHY_MIN_COMPLETIONS feeds jockey3_stream_streaming_healthy(), the
- * stricter "did the warm restart actually take" test: a real stream lands
- * hundreds of completions inside any plausible grace, so requiring a handful,
- * spread over at least half the time that many URBs need and still arriving,
- * rejects a trickle of implausibly fast FIFO-drain completions without
- * rejecting a healthy resume. See that function.
- */
-#define JOCKEY3_GRACE_MS_MIN		50
-#define JOCKEY3_GRACE_MS_MAX		5000
-#define JOCKEY3_HEALTHY_MIN_COMPLETIONS	4
-
-/*
- * Bounded-retry budget for jockey3_recover_urb_stream(), chip-wide because the
- * remedy it escalates to (a full usb_reset_device()) is shared by both
- * directions -- a per-direction counter would double the effective rate for
- * no reason. A window re-opens (and the counter resets) the first time the
- * budget is consulted after JOCKEY3_RECOVERY_WINDOW_MS has passed since the
- * current one started, so a chip that stops stalling is never left refusing
- * to recover for the rest of its life.
- *
- * The watchdog calls jockey3_recover_urb_stream() directly, and the xrun it
- * reports before restarting anything can wake a concurrent
- * jockey3_pcm_prepare() retry on the same direction before the
- * watchdog's own call returns. chip->recovery_in_progress (see
- * jockey3_recover_urb_stream()) makes that concurrent second call decline
- * outright rather than draw from this budget, so one physical stall still
- * draws against it at most once.
- */
-#define JOCKEY3_RECOVERY_MAX_ATTEMPTS	3
-#define JOCKEY3_RECOVERY_WINDOW_MS	60000
-
-/*
- * Resets in a row that did not bring the device back to steady streaming,
- * after which recovery stops altogether. The budget above only spaces resets
- * out; without this a device whose firmware no longer answers would be reset
- * a few times a minute for as long as it stays plugged in, each reset waiting
- * out control timeouts under the device lock. Only a replug or power cycle
- * helps such a device. Recovery is offered again when something starts using
- * it -- see jockey3_recovery_rearm() -- or when it starts streaming by itself.
- */
-#define JOCKEY3_RECOVERY_MAX_FUTILE_RESETS	3
-
-/*
- * Grace period for a PCM direction to reach steady streaming after its URB
- * ring is (re)started, in milliseconds. Sized well above the worst measured
- * restart latency rather than tuned close to it: the error cost is
- * asymmetric, since too long only delays an escalation that was coming
- * anyway, while too short kills a stream that was merely late.
- *
- * Writable at runtime (0644) and read through jockey3_start_grace_ms(),
- * which clamps to [JOCKEY3_GRACE_MS_MIN, JOCKEY3_GRACE_MS_MAX] so a bad write
- * cannot drive the grace down to or below the stall threshold.
- */
-static int start_grace_ms = 200;
-module_param(start_grace_ms, int, 0644);
-MODULE_PARM_DESC(start_grace_ms, "Grace (ms) for PCM to reach steady streaming after its URB ring is (re)started.");
-
-/*
- * Current start-grace budget in ms, clamped so a runtime write cannot drive
- * it to or below the stall threshold.
- */
-static unsigned int jockey3_start_grace_ms(void)
-{
-	int ms = READ_ONCE(start_grace_ms);
-
-	return clamp(ms, JOCKEY3_GRACE_MS_MIN, JOCKEY3_GRACE_MS_MAX);
-}
+/* How often jockey3_stall_work() checks that each direction completed URBs */
+#define JOCKEY3_STALL_POLL_MS 1000
 
 /**
  * struct jockey3_pcm_urb_stream - per-direction PCM streaming state
@@ -378,27 +217,6 @@ static unsigned int jockey3_start_grace_ms(void)
  * @bufs: transfer buffer for each URB, allocated at the maximum N; @n_pkts,
  *	not this width, governs how many bytes an URB actually transfers
  * @urbs_in_flight: number of submitted URBs; diagnostic, must reach 0 after a stop
- * @last_callback_time: ktime of the last successful completion, for stall
- *	detection; see jockey3_note_completion() for what counts. Zeroed by
- *	jockey3_stop_urbs() so a stopped stream is not reported as alive.
- * @first_callback_time: ktime of the first completion since the last
- *	jockey3_start_urbs(); zeroed there and by jockey3_stop_urbs(). With
- *	@completions_since_start it lets jockey3_stream_streaming_healthy()
- *	judge cadence, not just recency: the device can retire a URB
- *	microseconds after submit, which is a FIFO draining rather than audio.
- *	Set lock-free from the completion handler.
- * @completions_since_start: count of successful completions since the last
- *	jockey3_start_urbs(); zeroed there and by jockey3_stop_urbs(). atomic_t,
- *	incremented lock-free from the completion handler.
- * @urbs_started_time: ktime at which jockey3_start_urbs() submitted this
- *	direction's ring; zeroed by jockey3_stop_urbs(). The watchdog measures
- *	from here until the first completion arrives. A separate timestamp is
- *	needed because @last_callback_time is deliberately 0 between a start and
- *	the first completion, which jockey3_check_urb_stream_alive() must keep
- *	reading as "not alive" -- so the watchdog cannot reuse it without either
- *	reporting a stall at every start or breaking the post-rate-change check.
- *	It doubles as the watchdog's post-start grace baseline (the grace
- *	duration is start_grace_ms).
  * @lock: protects the fields marked "@lock" below; IRQ-safe leaf
  * @dma_off: byte offset into runtime->dma_area, i.e. the hardware pointer; @lock
  * @period_off: bytes accumulated towards the current period; @lock
@@ -421,30 +239,17 @@ static unsigned int jockey3_start_grace_ms(void)
  *	successful completion while below JOCKEY3_MAX_URB_ERRORS, and by
  *	jockey3_start_urbs(). Once it reaches the limit the direction has given
  *	up: no URB of it is resubmitted, successful or not, until the next start.
- * @stall_reported: the watchdog has logged the onset of the current stall;
- *	@lock. Edge flag, so a wedge produces one onset line and one closing
- *	line rather than one per tick. Cleared either by the stream completing a
- *	URB again, or by jockey3_watchdog_clear_stall() when a restart ends the
- *	outage first -- which is the common case, since every recovery path goes
- *	through jockey3_stop_urbs()/jockey3_start_urbs().
- * @stall_since: ktime the current stall was measured from; @lock. Only
- *	meaningful while @stall_reported is set, and used to report how long the
- *	outage lasted once the stream comes back.
- * @retry_at: ktime before which the watchdog starts no further recovery ladder
- *	for this direction; 0 for none pending. Written by jockey3_watchdog_check()
- *	only; atomic because jockey3_watchdog_next_delay_ms() reads it from
- *	other contexts.
- * @retry_backoff_ms: how long the watchdog waits after its next ladder before
- *	another, in [JOCKEY3_WATCHDOG_RETRY_MIN_MS, JOCKEY3_WATCHDOG_RETRY_MAX_MS];
- *	jockey3_watchdog_check() only, which the work item never runs twice at
- *	once.
- * @steady_since: ktime of the first watchdog tick of the current run of
- *	steady streaming, 0 while there is none; jockey3_watchdog_check() only.
- *	The backoff resets once this run lasts @retry_backoff_ms.
+ * @completions: URBs completed with data; @lock. Wraps, and is only ever
+ *	compared with @completions_seen.
+ * @completions_seen: @completions at the last jockey3_stall_work() tick, or at
+ *	the last jockey3_start_urbs(); @lock
+ * @stalled: the last tick found no completion since the one before; @lock.
+ *	Cleared by a tick that finds one, and by jockey3_start_urbs().
+ *	jockey3_pcm_prepare() fails while it is set.
  * @n_shift: log2 of the Ploytec packets per URB ("N") the next resubmission
  *	will carry, in [0, 3]; @lock. Set by jockey3_pcm_hw_params() from the
  *	period size and reset to the default by jockey3_pcm_close(), so an idle
- *	direction never re-arms at a stale N. Changing it does not tear the ring
+ *	direction never runs at a stale N. Changing it does not tear the ring
  *	down -- the wire cannot tell one N x 512 B transfer from N separate ones
  *	-- so each URB picks up the value at its next resubmission.
  * @n_pkts: 1 << @n_shift, mirrored for loop bounds; @lock
@@ -455,10 +260,6 @@ struct jockey3_pcm_urb_stream {
 	struct urb *urbs[JOCKEY3_N_URBS];
 	unsigned char *bufs[JOCKEY3_N_URBS];
 	atomic_t urbs_in_flight;
-	atomic64_t last_callback_time;
-	atomic64_t first_callback_time;
-	atomic_t completions_since_start;
-	atomic64_t urbs_started_time;
 	spinlock_t lock;	/* protects this stream's state; IRQ-safe leaf */
 	unsigned int dma_off;
 	unsigned int period_off;
@@ -468,11 +269,9 @@ struct jockey3_pcm_urb_stream {
 	wait_queue_head_t drain_wait;
 	bool stopping;
 	unsigned int consec_errors;
-	bool stall_reported;
-	u64 stall_since;
-	atomic64_t retry_at;
-	unsigned int retry_backoff_ms;
-	u64 steady_since;
+	unsigned int completions;
+	unsigned int completions_seen;
+	bool stalled;
 	u8 n_shift;
 	u8 n_pkts;
 };
@@ -491,63 +290,15 @@ struct jockey3_pcm_urb_stream {
  * @xfer_buf: bounce buffer for EP0 control transfers, USB_XFER_BUF_SIZE bytes.
  *	Serialized by @rate_mutex once the card is live. The one exception is
  *	jockey3_initialize(), which runs from probe before the card is
- *	registered or the watchdog armed, so it is the only user in existence.
+ *	registered, so it is the only user in existence.
  * @rate_mutex: serializes sample-rate changes and the URB stop/start that goes
  *	with them; process context only, outermost lock
- * @flags: JOCKEY3_FLAG_* bits, atomic bitops. SUSPENDED is set before
- *	jockey3_suspend() takes @rate_mutex and cleared by
- *	jockey3_restore_device() under it, so a tick blocked on that mutex sees
- *	it on the way out.
+ * @flags: JOCKEY3_FLAG_* bits, atomic bitops
  * @current_rate: sample rate the hardware is programmed to; @rate_mutex
  * @dev_idx: card slot held in jockey3_devices_used
- * @reset_done: completed by jockey3_reset_work() for a reset this driver
- *	starts, by jockey3_post_reset() for one started anywhere else, and by
- *	jockey3_disconnect() so a waiter is released when the work is cancelled
- *	before it ran. Re-armed by jockey3_queue_reset() and jockey3_pre_reset()
- *	respectively.
- * @reset_work: runs the reset jockey3_queue_reset() asks for; see
- *	jockey3_reset_work()
- * @reset_rc: outcome of the last reset @reset_work ran or failed to run, 0 on
- *	success; also set when the device re-enumerated but could not be
- *	brought up again. Written before @reset_done is completed and read
- *	after it
- * @watchdog_work: periodic URB liveness check; see jockey3_watchdog_work().
- *	Armed by jockey3_start_urbs() and disarmed by jockey3_stop_urbs(), so it
- *	runs exactly when the URBs are supposed to be flowing -- which, for this
- *	device, is its whole lifetime rather than only while a PCM stream is open.
- * @recovery_attempts: resets taken from the current window by
- *	jockey3_recovery_budget_take(); not mutex-protected, since
- *	jockey3_pcm_hw_params()'s post-rate-change liveness check runs outside
- *	@rate_mutex by design. The two-atomic race with @recovery_window_start is
- *	benign: the worst case is a handful of extra resets in one window, not a
- *	stuck or negative budget.
- * @recovery_window_start: ktime the current budget window opened; 0 before
- *	the first attempt. See JOCKEY3_RECOVERY_WINDOW_MS.
- * @futile_resets: resets queued since the device last streamed steadily; at
- *	JOCKEY3_RECOVERY_MAX_FUTILE_RESETS recovery stops, one above it once that
- *	has been logged. Cleared by jockey3_recovery_rearm().
- * @recovery_in_progress: one jockey3_recover_urb_stream() ladder running at a
- *	time, chip-wide rather than per-direction for the same reason
- *	@recovery_attempts is chip-wide: jockey3_stop_urbs()/jockey3_start_urbs()
- *	restart the shared ring for both directions together, so a Playback
- *	recovery and a concurrent Capture recovery -- e.g. the watchdog and a
- *	racing jockey3_pcm_prepare() retry -- would step on each other's
- *	stop/start (or reset) sequence rather than being independent. A second
- *	caller finding this already set declines immediately rather than racing
- *	the first; the first caller's restart brings back whichever direction
- *	the second one wanted too. Test-and-set via atomic_cmpxchg() rather than
- *	a mutex held across the whole ladder, since jockey3_check_urb_stream_alive()
- *	callers elsewhere poll rather than block on recovery finishing.
- * @warm_start: true if the current URB ring was last started by the stall
- *	watchdog's own lightweight restart, false for every other (re)start
- *	(first open, rate change, USB reset, resume, probe). Both kinds share
- *	one start_grace_ms; this only labels which one is in effect, for
- *	dev_dbg(). Chip-wide, not per-direction: jockey3_start_urbs() restarts
- *	the shared ring for both directions at once. Plain bool, written by
- *	jockey3_start_urbs() and read unlocked by the watchdog via
- *	WRITE_ONCE()/READ_ONCE().
- * @midi_in_substream: open MIDI IN substream, or NULL; @midi_lock
- * @midi_out_substream: open MIDI OUT substream, or NULL; @midi_lock
+ * @stall_work: checks once a second that both directions complete URBs; see
+ *	jockey3_stall_work(). Scheduled by jockey3_start_urbs() and cancelled by
+ *	jockey3_stop_urbs(), so it runs exactly while the URBs are meant to flow.
  * @midi_in_urb: the single MIDI IN URB; not anchored, killed directly
  * @midi_in_buf: transfer buffer for @midi_in_urb
  * @midi_lock: protects the MIDI fields; IRQ-safe leaf
@@ -573,15 +324,7 @@ struct jockey3_chip {
 	unsigned long flags;
 	unsigned int current_rate;
 	unsigned int dev_idx;
-	struct completion reset_done;
-	struct work_struct reset_work;
-	int reset_rc;
-	struct delayed_work watchdog_work;
-	atomic_t recovery_attempts;
-	atomic64_t recovery_window_start;
-	atomic_t futile_resets;
-	atomic_t recovery_in_progress;
-	bool warm_start;	/* set by jockey3_start_urbs(): warm vs cold, for dev_dbg() only */
+	struct delayed_work stall_work;
 
 	/* MIDI Path */
 	struct snd_rawmidi_substream *midi_in_substream;
@@ -644,22 +387,19 @@ static void jockey3_release_slot(unsigned int dev_idx)
 
 /* Chip flags */
 #define JOCKEY3_FLAG_DISCONNECTED	0
-#define JOCKEY3_FLAG_RESETTING		1
-#define JOCKEY3_FLAG_SUSPENDED		2
 
 static inline bool jockey3_is_disconnected(const struct jockey3_chip *chip)
 {
 	return test_bit(JOCKEY3_FLAG_DISCONNECTED, &chip->flags);
 }
 
-static inline bool jockey3_is_resetting(const struct jockey3_chip *chip)
+static inline struct jockey3_pcm_urb_stream *jockey3_get_pcm_urb_stream(struct jockey3_chip *chip,
+									const int direction)
 {
-	return test_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
-}
-
-static inline bool jockey3_is_suspended(const struct jockey3_chip *chip)
-{
-	return test_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
+	if (direction == SNDRV_PCM_STREAM_PLAYBACK)
+		return &chip->playback;
+	else
+		return &chip->capture;
 }
 
 /*
@@ -694,160 +434,6 @@ static void jockey3_set_current_rate(struct jockey3_chip *chip, unsigned int rat
  * the only caller that could not take the mutex was .trigger, which runs in
  * atomic context and must not block at all.
  */
-
-/*
- * Wait, bounded, for chip->reset_done. Shared by
- * jockey3_wait_for_reset_completion() and jockey3_run_recovery_ladder().
- */
-static int jockey3_wait_reset_done(struct jockey3_chip *chip)
-{
-	/*
-	 * Empirical testing shows that the reset cycle typically takes around
-	 * 334 ms; a 1000 ms timeout gives sufficient headroom.
-	 */
-	dev_dbg(&chip->intf0->dev, "Waiting for reset completion\n");
-
-	if (!wait_for_completion_timeout(&chip->reset_done, msecs_to_jiffies(1000))) {
-		dev_warn(&chip->intf0->dev, "Timeout waiting for reset completion\n");
-		return -EAGAIN;
-	}
-
-	if (jockey3_is_disconnected(chip))
-		return -ENODEV;
-
-	return 0;
-}
-
-/*
- * Bounded, synchronous wait for a device reset in flight, whether this driver
- * queued it with jockey3_queue_reset() or it was started anywhere else.
- * chip->reset_done is completed by jockey3_reset_work() or
- * jockey3_post_reset() respectively, and also by jockey3_disconnect() so that
- * a waiter is released when the reset work is cancelled before it ran.
- *
- * Deliberately does NOT call usb_reset_device() in the caller's thread. That
- * needs the device lock, which every unbind holds across jockey3_disconnect()
- * and the card teardown behind it, and a reset that ends in rebinding marked
- * interfaces runs that teardown in the resetting thread itself. Neither
- * belongs in a thread that is still executing an ioctl on one of that card's
- * file descriptors, so the reset runs on chip->reset_work instead.
- *
- * Until the card was switched from snd_devm_card_new() to
- * snd_card_free_when_closed() this was worse still: the teardown blocked in
- * snd_card_free() waiting for that same file descriptor to be closed, which
- * could never happen. That specific self-deadlock is gone, but reaching a
- * disconnect from inside an ioctl on the disconnecting card remains something
- * to keep out of this driver's calling threads.
- */
-static int jockey3_wait_for_reset_completion(struct jockey3_chip *chip)
-{
-	if (!jockey3_is_resetting(chip))
-		return 0;
-
-	return jockey3_wait_reset_done(chip);
-}
-
-/*
- * The reset jockey3_queue_reset() asks for, run here rather than through
- * usb_queue_reset_device(). The USB core's own work skips the reset, and with
- * it pre_reset() and post_reset(), whenever usb_lock_device_for_reset() fails:
- * the device is suspended or gone, the interface is unbinding, or the lock is
- * not free within a second. Nothing would then clear RESETTING, and every
- * path gated on it would stay shut until replug.
- * Here the outcome is recorded and RESETTING cleared whether or not the reset
- * ran.
- *
- * The chip outlives this work: jockey3_disconnect() and
- * jockey3_free_resources() cancel it, and neither can run inside it.
- * usb_reset_device() unbinds an interface in the resetting thread only if it
- * is marked for rebinding while still bound: after a pre_reset() or
- * post_reset() that returned non-zero, which this driver's never do, or a
- * reset-resume of a driver without reset_resume(), which this driver never
- * is while bound. A failed reset leaves the unbind to hub_wq.
- */
-static void jockey3_reset_work(struct work_struct *work)
-{
-	struct jockey3_chip *chip = container_of(work, struct jockey3_chip, reset_work);
-	int ret;
-
-	/* jockey3_post_reset() overwrites this if bringing the device up failed */
-	chip->reset_rc = 0;
-
-	ret = usb_lock_device_for_reset(chip->dev, chip->intf0);
-	if (!ret) {
-		ret = usb_reset_device(chip->dev);
-		usb_unlock_device(chip->dev);
-	}
-
-	if (ret)
-		chip->reset_rc = ret;
-	clear_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
-	complete_all(&chip->reset_done);
-}
-
-/*
- * Queue a full USB reset and arm chip->reset_done for a waiter. Does not
- * wait; pair with jockey3_wait_reset_done() for that, and read
- * chip->reset_rc after it.
- *
- * A reset already in flight is left to finish rather than queued again: that
- * waiter's completion is the one to wait for, and re-arming it under a work
- * whose tail is still to run would let that tail release the new waiter.
- */
-static void jockey3_queue_reset(struct jockey3_chip *chip)
-{
-	if (jockey3_is_resetting(chip))
-		return;
-
-	reinit_completion(&chip->reset_done);
-	set_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
-	schedule_work(&chip->reset_work);
-}
-
-/*
- * Chip-wide bounded-retry budget consulted by jockey3_recover_urb_stream()
- * before it escalates to a full USB reset. Returns true if the caller may go
- * ahead. A window older than JOCKEY3_RECOVERY_WINDOW_MS (or none opened yet)
- * is replaced with a fresh one, so a chip that stops stalling is never left
- * permanently refusing to recover; within a live window, up to
- * JOCKEY3_RECOVERY_MAX_ATTEMPTS resets are allowed before further attempts
- * are declined and reported instead.
- */
-static bool jockey3_recovery_budget_take(struct jockey3_chip *chip)
-{
-	u64 now = ktime_get_mono_fast_ns();
-	u64 window_start = atomic64_read(&chip->recovery_window_start);
-
-	if (!window_start ||
-	    now - window_start > (u64)JOCKEY3_RECOVERY_WINDOW_MS * NSEC_PER_MSEC) {
-		atomic64_set(&chip->recovery_window_start, now);
-		atomic_set(&chip->recovery_attempts, 1);
-		return true;
-	}
-
-	return atomic_inc_return(&chip->recovery_attempts) <= JOCKEY3_RECOVERY_MAX_ATTEMPTS;
-}
-
-/*
- * Offer recovery again after JOCKEY3_RECOVERY_MAX_FUTILE_RESETS stopped it: on
- * steady streaming, on a PCM or rawmidi open, on resume and after a reset
- * started from outside the driver. Not on a PCM prepare, which a client
- * looping on a dead stream issues on every xrun and would turn back into an
- * endless string of resets.
- */
-static void jockey3_recovery_rearm(struct jockey3_chip *chip)
-{
-	atomic_set(&chip->futile_resets, 0);
-}
-
-static inline struct jockey3_pcm_urb_stream *jockey3_get_pcm_urb_stream(struct jockey3_chip *chip,
-									const int direction)
-{
-	if (direction == SNDRV_PCM_STREAM_PLAYBACK)
-		return &chip->playback;
-	else
-		return &chip->capture;
-}
 
 static void jockey3_set_rate_committed(struct jockey3_chip *chip, const int direction,
 				       bool committed)
@@ -1047,7 +633,7 @@ static inline enum jockey3_urb_state jockey3_urb_check(const struct urb *urb)
 static void jockey3_warn_unexpected_stop(struct jockey3_chip *chip, bool stopping,
 					 int status, const char *type)
 {
-	if (stopping || jockey3_is_disconnected(chip) || jockey3_is_resetting(chip))
+	if (stopping || jockey3_is_disconnected(chip))
 		return;
 
 	if (chip->dev->state == USB_STATE_NOTATTACHED)
@@ -1139,8 +725,7 @@ static void jockey3_resubmit_failed(struct jockey3_chip *chip, int err, const ch
  * These are frequently transient -- marginal cabling and some host controllers
  * produce them routinely -- so a single one must not disable the card. Keep
  * resubmitting while the consecutive count stays below JOCKEY3_MAX_URB_ERRORS;
- * at the limit, stop the whole direction and leave recovery to the next
- * .prepare, which already carries the stall detection and reset path.
+ * at the limit, stop the whole direction.
  *
  * The stop is for the whole ring, not just the URB that crossed the limit:
  * the completion handlers resubmit nothing while the count is at the limit,
@@ -1192,35 +777,6 @@ static bool jockey3_urb_error_give_up(struct jockey3_chip *chip,
 	return true;
 }
 
-/*
- * Record one URB completion for the liveness and cadence checks. The device can
- * retire a URB microseconds after submit -- a hardware-side FIFO draining rather
- * than audio actually clocked onto or off the wire -- so
- * jockey3_stream_streaming_healthy() needs the first completion's time and the
- * running count, not just the last time, to tell real flow from that trickle.
- *
- * Only a completion that moved data counts: not a transport error, not a
- * capture URB too short to hold a packet, and nothing once the direction has
- * given up. A device that fails every transfer still completes URBs, and
- * counting those would let a restart into it pass the health check and skip
- * the reset, and keep the watchdog from seeing the stall at all. A run of
- * errors short of the give-up limit therefore reads as silence too; with a
- * ring of JOCKEY3_N_URBS the other URBs normally keep completing through it.
- *
- * Lock-free; called by each completion handler once it knows. If two completions
- * race, exactly one sees the count go 1->1 and stamps @first_callback_time; a
- * transient @last_callback_time < @first_callback_time is harmless, the health
- * check rejects it and is re-polled.
- */
-static void jockey3_note_completion(struct jockey3_pcm_urb_stream *urb_stream)
-{
-	u64 now = ktime_get_mono_fast_ns();
-
-	atomic64_set(&urb_stream->last_callback_time, now);
-	if (atomic_inc_return(&urb_stream->completions_since_start) == 1)
-		atomic64_set(&urb_stream->first_callback_time, now);
-}
-
 static void jockey3_capture_callback(struct urb *urb)
 {
 	struct jockey3_chip *chip = urb->context;
@@ -1229,7 +785,6 @@ static void jockey3_capture_callback(struct urb *urb)
 	int n_pkts = 0;
 	bool period_elapsed = false;
 	bool data_valid = true;
-	bool moved_data = false;
 	bool active = false;
 	bool stopping;
 	int sp, ret;
@@ -1287,10 +842,11 @@ static void jockey3_capture_callback(struct urb *urb)
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
 		if (data_valid && urb_stream->consec_errors < JOCKEY3_MAX_URB_ERRORS) {
 			urb_stream->consec_errors = 0;
-			moved_data = true;
+			urb_stream->completions++;
 		}
 
-		if (moved_data && !urb_stream->stopping &&
+		if (data_valid && !urb_stream->consec_errors &&
+		    !urb_stream->stopping &&
 		    urb_stream->running && urb_stream->substream) {
 			urb_stream->callbacks_active++;
 			active = true;
@@ -1313,9 +869,6 @@ static void jockey3_capture_callback(struct urb *urb)
 					urb->transfer_buffer + sp * PLOYTEC_PKT_SIZE);
 		}
 	}
-
-	if (moved_data)
-		jockey3_note_completion(urb_stream);
 
 	/*
 	 * Step 2: Safe Zone. ALSA core can't free 'substream' because
@@ -1455,7 +1008,6 @@ static void jockey3_playback_callback(struct urb *urb)
 	unsigned int submit_pkts;
 	bool period_elapsed = false;
 	bool data_valid = true;
-	bool moved_data = false;
 	bool resubmit;
 	bool active = false;
 	bool stopping;
@@ -1505,10 +1057,11 @@ static void jockey3_playback_callback(struct urb *urb)
 
 		if (data_valid && urb_stream->consec_errors < JOCKEY3_MAX_URB_ERRORS) {
 			urb_stream->consec_errors = 0;
-			moved_data = true;
+			urb_stream->completions++;
 		}
 
-		if (moved_data && !urb_stream->stopping &&
+		if (data_valid && !urb_stream->consec_errors &&
+		    !urb_stream->stopping &&
 		    urb_stream->running && urb_stream->substream) {
 			urb_stream->callbacks_active++;
 			active = true;
@@ -1522,9 +1075,6 @@ static void jockey3_playback_callback(struct urb *urb)
 				jockey3_silence_out_packet(buf + sp * PLOYTEC_PKT_SIZE);
 		}
 	}
-
-	if (moved_data)
-		jockey3_note_completion(urb_stream);
 
 	/*
 	 * The outgoing MIDI data is encapsulated in the playback stream, one
@@ -1658,163 +1208,79 @@ static void jockey3_midi_in_callback(struct urb *urb)
 		jockey3_resubmit_failed(chip, ret, "MIDI IN");
 }
 
-/*
- * How long until a direction's watchdog deadline (last activity plus
- * JOCKEY3_WATCHDOG_STALL_MS, or the current start grace if no completion has
- * arrived since the last start), in ms clamped to
- * [JOCKEY3_WATCHDOG_MIN_POLL_MS, JOCKEY3_WATCHDOG_POLL_MS]. Returns
- * JOCKEY3_WATCHDOG_POLL_MS if the direction has never started (no deadline to
- * chase yet), and the floor if the deadline has already passed and no
- * recovery backoff is holding, so a confirmed stall gets rechecked tightly
- * instead of waiting out a stale window. Only meaningful while a PCM stream
- * is open somewhere -- see the caller, jockey3_watchdog_arm().
+/**
+ * jockey3_stall_check() - one direction's share of a jockey3_stall_work() tick
+ * @chip: driver state
+ * @urb_stream: the direction to check
+ * @type: direction name, for the log messages
+ *
+ * A direction is stalled when a whole tick has passed without one URB
+ * completing with data. A URB that failed, or a capture URB too short to hold
+ * a packet, does not count: a device that fails every transfer still completes
+ * URBs. A direction that gave up after JOCKEY3_MAX_URB_ERRORS is therefore
+ * reported here as well, once its ring has drained.
+ *
+ * The stall is logged once and a running substream gets an xrun.
+ * jockey3_pcm_prepare() then fails for as long as the stall lasts, because
+ * nothing in the driver brings the device back and a stream must not be
+ * started into it.
  */
-static unsigned long jockey3_watchdog_next_delay_ms(struct jockey3_chip *chip,
-						    const struct jockey3_pcm_urb_stream *urb_stream)
+static void jockey3_stall_check(struct jockey3_chip *chip,
+				struct jockey3_pcm_urb_stream *urb_stream, const char *type)
 {
-	u64 last = atomic64_read(&urb_stream->last_callback_time);
-	u64 started = atomic64_read(&urb_stream->urbs_started_time);
-	u64 threshold_ms = JOCKEY3_WATCHDOG_STALL_MS;
-	unsigned int grace_ms = jockey3_start_grace_ms();
-	u64 now, remaining_ns;
+	bool stalled, was_stalled;
 
-	if (!started)
-		return JOCKEY3_WATCHDOG_POLL_MS;
-
-	now = ktime_get_mono_fast_ns();
-
-	/*
-	 * Mirror jockey3_watchdog_check()'s own time-based grace window
-	 * (see its kernel-doc): while still inside it, the deadline to chase
-	 * is urbs_started_time + grace_ms regardless of whether an early
-	 * completion has already advanced last_callback_time, or this would
-	 * schedule a tight re-poll off a completion that does not end grace.
-	 */
-	if (now - started < (u64)grace_ms * NSEC_PER_MSEC) {
-		last = started;
-		threshold_ms = grace_ms;
-	} else if (!last) {
-		last = started;
+	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
+		was_stalled = urb_stream->stalled;
+		stalled = urb_stream->completions == urb_stream->completions_seen;
+		urb_stream->completions_seen = urb_stream->completions;
+		urb_stream->stalled = stalled;
 	}
 
-	remaining_ns = last + threshold_ms * NSEC_PER_MSEC - now;
+	if (stalled == was_stalled)
+		return;
 
-	if ((s64)remaining_ns <= 0) {
-		/*
-		 * Stalled. While the backoff holds the next ladder off there is
-		 * nothing for a tight re-poll to act on; the ceiling bounds how
-		 * late a stream coming back on its own is noticed.
-		 */
-		u64 retry_at = atomic64_read(&urb_stream->retry_at);
-
-		if (retry_at > now)
-			return clamp_t(unsigned long,
-				       div_u64(retry_at - now, NSEC_PER_MSEC),
-				       JOCKEY3_WATCHDOG_MIN_POLL_MS, JOCKEY3_WATCHDOG_POLL_MS);
-		return JOCKEY3_WATCHDOG_MIN_POLL_MS;
+	if (!stalled) {
+		dev_info(&chip->intf0->dev, "%s stream is completing URBs again\n", type);
+		return;
 	}
 
-	return clamp_t(unsigned long, div_u64(remaining_ns, NSEC_PER_MSEC),
-		       JOCKEY3_WATCHDOG_MIN_POLL_MS, JOCKEY3_WATCHDOG_POLL_MS);
-}
-
-/* Forward declaration: defined further down, alongside its other caller jockey3_pcm_hw_params() */
-static bool jockey3_stream_is_open(struct jockey3_chip *chip, const int direction);
-
-/*
- * Schedule the next watchdog tick.
- *
- * State-dependent cadence. With no substream open nothing is waiting on ALSA
- * core's wait_for_avail() timeout, so there is no reason to chase
- * JOCKEY3_WATCHDOG_STALL_MS; poll at the JOCKEY3_WATCHDOG_POLL_MS ceiling.
- * Once a substream is open, self-reschedule from the nearer of the two
- * directions' deadlines, as dev_watchdog() does in net/sched/sch_generic.c.
- * Capture's deadline counts only while a capture stream is open: an idle
- * Capture stall is logged, never recovered (see jockey3_watchdog_check()),
- * and chasing its long-passed deadline would pin the tick to
- * JOCKEY3_WATCHDOG_MIN_POLL_MS for as long as Playback stays open.
- *
- * Unlike dev_watchdog() the delay is not passed through
- * round_jiffies_relative(), which rounds to whole seconds -- right for a
- * multi-second watchdog_timeo, two orders of magnitude too coarse here.
- *
- * mod_delayed_work() rather than queue_delayed_work(), which leaves a pending
- * tick alone: the delay is computed from the current state, so the newest is
- * the one to keep. Otherwise the one-second tick armed while nothing was open
- * would hold off the first check of a stream that has just been prepared, and
- * a restart could not pull in a tick armed before it. Mostly the delay runs
- * to a fixed deadline and re-arming does not move it. Only the floor for a
- * stall nothing holds off is counted from now, and the callers that could
- * push it out are a restart and a prepare, each of which first spends a start
- * grace on that stall.
- *
- * system_long_wq rather than system_wq: the tick is cheap, but
- * jockey3_watchdog_check() may call jockey3_recover_urb_stream(), which blocks
- * for seconds, and system_wq items are expected to be short.
- */
-static void jockey3_watchdog_arm(struct jockey3_chip *chip)
-{
-	bool capture_open = jockey3_stream_is_open(chip, SNDRV_PCM_STREAM_CAPTURE);
-	unsigned long delay_ms = JOCKEY3_WATCHDOG_POLL_MS;
-
-	if (capture_open || jockey3_stream_is_open(chip, SNDRV_PCM_STREAM_PLAYBACK))
-		delay_ms = jockey3_watchdog_next_delay_ms(chip, &chip->playback);
-	if (capture_open)
-		delay_ms = min(delay_ms, jockey3_watchdog_next_delay_ms(chip, &chip->capture));
-
-	mod_delayed_work(system_long_wq, &chip->watchdog_work, msecs_to_jiffies(delay_ms));
+	dev_err(&chip->intf0->dev,
+		"%s stream stalled: no URB completed for at least %u ms\n",
+		type, JOCKEY3_STALL_POLL_MS);
+	jockey3_report_xrun(urb_stream);
 }
 
 /**
- * jockey3_watchdog_clear_stall() - close out a stall that a restart ended
- * @chip: driver state
- * @urb_stream: the affected direction
- * @type: direction name, for the log message
+ * jockey3_stall_work() - look for a direction that stopped completing URBs
+ * @work: the chip's stall_work
  *
- * Every recovery path in this driver goes through jockey3_stop_urbs() and
- * jockey3_start_urbs(), so a stalled stream is essentially always brought back
- * by a restart rather than by starting to complete URBs again on its own. If
- * the restart simply cleared the flag, the watchdog's onset line would never
- * be paired with anything and the outage would have no recorded end -- which
- * makes "stalls that ended" indistinguishable from "stalls still open" for
- * anything reading the log afterwards.
+ * Every error path in this driver hangs off a URB completion, so a device
+ * that simply stops completing URBs is invisible to all of them. A playback
+ * stream in that state does not even produce an xrun, because the hardware
+ * pointer stops advancing. The URBs run for as long as the device is bound,
+ * so this does too: there is no state in which "no completions" is
+ * legitimate.
  *
- * So the restart closes the outage explicitly. Together with the recovery line
- * in jockey3_watchdog_check(), every onset has exactly one counterpart.
+ * Detection only. See jockey3_stall_check() for what a stall leads to.
  */
-static void jockey3_watchdog_clear_stall(struct jockey3_chip *chip,
-					 struct jockey3_pcm_urb_stream *urb_stream,
-					 const char *type)
+static void jockey3_stall_work(struct work_struct *work)
 {
-	u64 outage_ns = 0;
-	bool reported;
+	struct jockey3_chip *chip = container_of(to_delayed_work(work),
+						 struct jockey3_chip, stall_work);
 
-	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
-		reported = urb_stream->stall_reported;
-		if (reported)
-			outage_ns = ktime_get_mono_fast_ns() - urb_stream->stall_since;
-		urb_stream->stall_reported = false;
-	}
+	/*
+	 * usb_disconnect() marks the device before it unbinds the interfaces.
+	 * In that window a stall is the device leaving, and
+	 * jockey3_disconnect() is on its way.
+	 */
+	if (chip->dev->state == USB_STATE_NOTATTACHED)
+		return;
 
-	if (reported)
-		dev_warn(&chip->intf0->dev,
-			 "%s URB stream restarted after stalling for %llu ms\n",
-			 type, div_u64(outage_ns, NSEC_PER_MSEC));
-}
+	jockey3_stall_check(chip, &chip->playback, "Playback");
+	jockey3_stall_check(chip, &chip->capture, "Capture");
 
-/*
- * Stop the watchdog from the URB teardown path.
- *
- * Deliberately the non-sync cancel: jockey3_stop_urbs() runs inside rate_mutex
- * at several sites and the work item takes locks of its own, so waiting for a
- * running tick here would be a deadlock waiting to happen. Not waiting is safe
- * because a tick that is already running re-reads 'stopping' under the stream
- * lock and does nothing. The sync cancel that teardown does need lives in
- * jockey3_disconnect() and in probe's error path, where no mutex is held.
- */
-static void jockey3_watchdog_disarm(struct jockey3_chip *chip)
-{
-	cancel_delayed_work(&chip->watchdog_work);
+	schedule_delayed_work(&chip->stall_work, msecs_to_jiffies(JOCKEY3_STALL_POLL_MS));
 }
 
 /**
@@ -1829,7 +1295,13 @@ static void jockey3_stop_urbs(struct jockey3_chip *chip)
 {
 	dev_dbg(&chip->intf0->dev, "Stopping all URBs\n");
 
-	jockey3_watchdog_disarm(chip);
+	/*
+	 * First, so that no tick reads a ring stopped on purpose as stalled.
+	 * Waiting for a running tick is safe here: it takes the stream
+	 * spinlocks and the ALSA stream lock, and no caller holds either. It
+	 * never takes rate_mutex, which most callers do hold.
+	 */
+	cancel_delayed_work_sync(&chip->stall_work);
 
 	/*
 	 * Fence the completion handlers before killing anything. Each 'stopping'
@@ -1838,12 +1310,6 @@ static void jockey3_stop_urbs(struct jockey3_chip *chip)
 	 * released no handler can add a URB back to an anchor we are about to
 	 * drain. The spinlocks provide the required ordering; no explicit barrier
 	 * is needed.
-	 *
-	 * These stores must also stay above the timestamp zeroing below. The
-	 * watchdog is disarmed without waiting for a tick that is already
-	 * running, and such a tick samples the timestamps before it takes the
-	 * stream lock; 'stopping' being set by the time it gets there is the only
-	 * thing that stops it reporting a stall for a stream we stopped on purpose.
 	 */
 	scoped_guard(spinlock_irqsave, &chip->playback.lock)
 		chip->playback.stopping = true;
@@ -1869,21 +1335,6 @@ static void jockey3_stop_urbs(struct jockey3_chip *chip)
 	usb_kill_anchored_urbs(&chip->playback.anchor);
 	usb_kill_anchored_urbs(&chip->capture.anchor);
 
-	/*
-	 * Drop the liveness timestamps: a stale value would otherwise make
-	 * jockey3_check_urb_stream_alive() report a stopped stream as alive for
-	 * up to its 1 ms window. The cadence counters go with them so the next
-	 * start's jockey3_stream_streaming_healthy() sees only its own completions.
-	 */
-	atomic64_set(&chip->playback.last_callback_time, 0);
-	atomic64_set(&chip->capture.last_callback_time, 0);
-	atomic64_set(&chip->playback.first_callback_time, 0);
-	atomic64_set(&chip->capture.first_callback_time, 0);
-	atomic_set(&chip->playback.completions_since_start, 0);
-	atomic_set(&chip->capture.completions_since_start, 0);
-	atomic64_set(&chip->playback.urbs_started_time, 0);
-	atomic64_set(&chip->capture.urbs_started_time, 0);
-
 	/* after killing the URBs there will be no in-flight requests anymore since the callback
 	 * function has been called as part of the shutdown. The number of in-flight URBs should
 	 * therefore be zero at this point. Log an inconsistency error if not.
@@ -1897,8 +1348,7 @@ static void jockey3_stop_urbs(struct jockey3_chip *chip)
 }
 
 /*
- * Demote an unplug, as jockey3_start_urbs_failed() already does for the
- * aggregate result. -%ENOENT stays loud: the endpoints were disabled while the
+ * Demote an unplug. -%ENOENT stays loud: the endpoints were disabled while the
  * driver is still bound, which takes a device reset to undo.
  *
  * @slot is the ring slot, or -1 for the single MIDI IN URB.
@@ -1927,11 +1377,6 @@ static void jockey3_submit_failed(struct jockey3_chip *chip, int err,
 /**
  * jockey3_start_urbs() - submit all PCM and MIDI URBs
  * @chip: driver state
- * @warm: true only for the stall watchdog's own lightweight restart of a ring
- *	that was streaming a moment earlier; false for a cold start (first open,
- *	rate change, USB reset, resume, probe). Both share start_grace_ms; this
- *	only labels the restart for dev_dbg() and is recorded chip-wide in
- *	@chip->warm_start.
  *
  * Clears the stop fences and error budgets, then submits the full URB ring for
  * both directions plus the MIDI IN URB. Uses GFP_KERNEL, so process context
@@ -1940,12 +1385,11 @@ static void jockey3_submit_failed(struct jockey3_chip *chip, int err,
  * The return value must be checked. Only a completion handler resubmits a URB,
  * so a ring that comes up short stays short: nothing retries the URBs that
  * failed here, and the direction runs at reduced depth for as long as the
- * device stays bound, with no bookkeeping that would ever notice. Callers pass
- * the result to jockey3_start_urbs_failed(), or return it to their own caller.
+ * device stays bound, with no bookkeeping that would ever notice.
  *
  * Return: 0 on success, or the first submit error encountered.
  */
-static int jockey3_start_urbs(struct jockey3_chip *chip, bool warm)
+static int jockey3_start_urbs(struct jockey3_chip *chip)
 {
 	int i, ret, first_err = 0;
 	int n_playback = 0, n_capture = 0;
@@ -1954,15 +1398,7 @@ static int jockey3_start_urbs(struct jockey3_chip *chip, bool warm)
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
 
-	/*
-	 * Belt and braces; jockey3_recover_urb_stream() is what actually bails.
-	 * jockey3_restore_device() clears the flag before its own restart.
-	 */
-	if (jockey3_is_suspended(chip))
-		return -ESHUTDOWN;
-
-	dev_dbg(&chip->intf0->dev, "Starting all URBs (%s start, grace %u ms)\n",
-		warm ? "warm" : "cold", jockey3_start_grace_ms());
+	dev_dbg(&chip->intf0->dev, "Starting all URBs\n");
 
 	/*
 	 * Clear the error budget as well: a stream that was given up on must get
@@ -1973,41 +1409,23 @@ static int jockey3_start_urbs(struct jockey3_chip *chip, bool warm)
 	scoped_guard(spinlock_irqsave, &chip->playback.lock) {
 		chip->playback.stopping = false;
 		chip->playback.consec_errors = 0;
+		chip->playback.completions_seen = chip->playback.completions;
+		chip->playback.stalled = false;
 	}
 	scoped_guard(spinlock_irqsave, &chip->capture.lock) {
 		chip->capture.stopping = false;
 		chip->capture.consec_errors = 0;
+		chip->capture.completions_seen = chip->capture.completions;
+		chip->capture.stalled = false;
 	}
 	scoped_guard(spinlock_irqsave, &chip->midi_lock) {
 		chip->midi_stopping = false;
 		chip->midi_consec_errors = 0;
 	}
 
-	/* Report and clear any stall this restart is about to end */
-	jockey3_watchdog_clear_stall(chip, &chip->playback, "Playback");
-	jockey3_watchdog_clear_stall(chip, &chip->capture, "Capture");
-
 	/*
-	 * Stamp the start before submitting, not after: this is what the
-	 * watchdog measures from until the first completion arrives, and a URB
-	 * can complete before the loop below has finished. Reset the cadence
-	 * counters in the same breath, and record which grace applies.
-	 */
-	WRITE_ONCE(chip->warm_start, warm);
-	atomic64_set(&chip->playback.first_callback_time, 0);
-	atomic64_set(&chip->capture.first_callback_time, 0);
-	atomic_set(&chip->playback.completions_since_start, 0);
-	atomic_set(&chip->capture.completions_since_start, 0);
-	atomic64_set(&chip->playback.urbs_started_time, ktime_get_mono_fast_ns());
-	atomic64_set(&chip->capture.urbs_started_time, ktime_get_mono_fast_ns());
-
-	/*
-	 * Each direction's ring is (re)armed at its own current N
-	 * (jockey3_pcm_hw_params()), which persists across a restart rather than
-	 * falling back to the JOCKEY3_PLAYBACK_N/JOCKEY3_CAPTURE_N default just
-	 * because the ring turned over. A direction with no open stream is held
-	 * at that default by jockey3_pcm_close(), so it always re-arms at a
-	 * safe N.
+	 * Each direction's ring is armed at its own current N, which at probe is
+	 * the JOCKEY3_PLAYBACK_N/JOCKEY3_CAPTURE_N default.
 	 *
 	 * Both are read once here rather than per iteration: they are written
 	 * under the stream lock, which is not held here, so a re-load could
@@ -2071,75 +1489,17 @@ static int jockey3_start_urbs(struct jockey3_chip *chip, bool warm)
 	}
 
 	/*
-	 * Arm regardless of first_err. A ring that came up short, or did not come
-	 * up at all, is precisely the state worth watching: when the endpoints
-	 * have been disabled underneath us every submit fails and nothing is left
-	 * to report the resulting silence.
+	 * Whatever first_err is. A ring that did not come up at all completes
+	 * nothing, and that is the state the check exists to report.
 	 */
-	jockey3_watchdog_arm(chip);
+	schedule_delayed_work(&chip->stall_work, msecs_to_jiffies(JOCKEY3_STALL_POLL_MS));
 
 	return first_err;
 }
 
-/**
- * jockey3_start_urbs_failed() - react to a failed jockey3_start_urbs()
- * @chip: driver state
- * @err: the value jockey3_start_urbs() returned; 0 is ignored
- * @context: what was being attempted, for the log message
- *
- * Classifies a submit failure so that a condition needing a device reset is not
- * mistaken for an ordinary unplug:
- *
- * - %-ENOENT means the endpoint is administratively gone while the driver is
- *   still bound. usb_submit_urb() reports it when usb_pipe_endpoint() finds no
- *   endpoint, and usb_hcd_link_urb_to_ep() when the endpoint is not enabled --
- *   which is the state usb_set_interface() leaves interface 0 in when its
- *   SET_INTERFACE request fails, since it disables the endpoints before sending
- *   the request and does not re-enable them on that path. Nothing short of
- *   re-enumerating the device restores it.
- *
- * - %-ENODEV means the device is already detached, so a reset would be
- *   pointless and jockey3_disconnect() is on its way. This is the common case
- *   on an ordinary unplug and must not be treated like the one above.
- *
- * - anything else is reported and left alone; the watchdog picks up whatever
- *   silence results.
- *
- * Note that trying to undo the failure by selecting the working altsetting
- * again does not work: if the control endpoint is unresponsive, that request
- * times out as well and the endpoints stay disabled regardless.
- */
-static void jockey3_start_urbs_failed(struct jockey3_chip *chip, int err, const char *context)
-{
-	if (!err)
-		return;
-
-	if (err == -ENODEV || jockey3_is_disconnected(chip)) {
-		dev_dbg(&chip->intf0->dev, "Could not start URBs after %s: device is gone\n",
-			context);
-		return;
-	}
-
-	if (err == -ESHUTDOWN || jockey3_is_suspended(chip)) {
-		dev_dbg(&chip->intf0->dev,
-			"Could not start URBs after %s: device is suspended; the resume path will start them\n",
-			context);
-		return;
-	}
-
-	if (err == -ENOENT) {
-		dev_err(&chip->intf0->dev,
-			"Endpoints are disabled after %s; the device needs a reset to restore them\n",
-			context);
-		return;
-	}
-
-	dev_err(&chip->intf0->dev, "Failed to start URBs after %s: %d\n", context, err);
-}
-
 /*
- * Log a failed rate-change step at the severity it deserves, matching what
- * jockey3_start_urbs_failed() applies on the URB path.
+ * Log a failed rate-programming step at the severity it deserves: an unplug
+ * is not an error.
  */
 static void jockey3_rate_step_failed(struct jockey3_chip *chip, int err, const char *what)
 {
@@ -2200,767 +1560,6 @@ static int jockey3_set_rate(struct jockey3_chip *chip, unsigned int rate, bool c
 
 	dev_dbg(&chip->intf0->dev, "Rate set OK\n");
 	return 0;
-}
-
-static bool jockey3_stream_is_open(struct jockey3_chip *chip, const int direction)
-{
-	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
-	bool open;
-
-	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
-		open = urb_stream->substream;
-	}
-	return open;
-}
-
-/* Forward declaration: defined further down, alongside its other callers jockey3_pcm_hw_params()
- * and jockey3_pcm_prepare()
- */
-static int jockey3_recover_urb_stream(struct jockey3_chip *chip, const int direction,
-				      const char *context);
-
-static bool jockey3_check_urb_stream_alive(const struct jockey3_pcm_urb_stream *urb_stream)
-{
-	u64 last_time = atomic64_read(&urb_stream->last_callback_time);
-	u64 window_ns = JOCKEY3_LIVENESS_WINDOW_NS(READ_ONCE(urb_stream->n_shift));
-
-	if (!last_time)
-		return false;
-
-	/*
-	 * Alive if we had activity within the last window_ns. The window
-	 * must exceed one URB span (@n_pkts packet intervals) or a
-	 * perfectly healthy stream could sample as dead between completions
-	 * -- and scaling it with N (see JOCKEY3_LIVENESS_WINDOW_NS()) keeps
-	 * the same margin against that span at any N, rather than a fixed
-	 * window eating into a shrinking margin as N grows.
-	 */
-	return (ktime_get_mono_fast_ns() - last_time <= window_ns);
-}
-
-/*
- * Shortest wall-clock time one URB's worth of audio can legitimately occupy:
- * @n_pkts Ploytec packets, PLOYTEC_PLAYBACK_FRAMES (10) or
- * PLOYTEC_CAPTURE_FRAMES (8) PCM frames each, at @rate. Returns 0 if @rate or
- * N is not yet known. Completions arriving in a small fraction of this are a
- * hardware-side FIFO draining or the host controller retiring transfer
- * descriptors, not the device's audio pipeline running.
- */
-static u64 jockey3_min_urb_interval_ns(const struct jockey3_pcm_urb_stream *urb_stream,
-				       unsigned int rate, bool is_playback)
-{
-	unsigned int fpp = is_playback ? PLOYTEC_PLAYBACK_FRAMES : PLOYTEC_CAPTURE_FRAMES;
-	unsigned int n = READ_ONCE(urb_stream->n_pkts);
-
-	if (!rate || !n)
-		return 0;
-
-	return div_u64((u64)n * fpp * NSEC_PER_SEC, rate);
-}
-
-/*
- * jockey3_stream_streaming_healthy() - is this direction actually streaming,
- * as opposed to having produced a trickle of implausibly fast completions?
- *
- * jockey3_check_urb_stream_alive() answers "did anything complete just now",
- * which a single FIFO-drain completion satisfies. This is the stricter test,
- * used at the one decision that must not be fooled by trickle: whether the
- * stall watchdog's warm URB restart worked, or the ladder should escalate to a
- * full USB reset (a stream-killing event, and on this hardware one that can
- * leave the capture endpoint down). It requires
- *
- *   - at least JOCKEY3_HEALTHY_MIN_COMPLETIONS completions since the last
- *     start -- more than a FIFO drain supplies, and a real stream lands
- *     hundreds inside any plausible grace;
- *   - those spread over at least half the time that many real URBs would take
- *     (rejects a fast burst);
- *   - the most recent one still within jockey3_check_urb_stream_alive()'s
- *     N-scaled liveness window (rejects a burst that then stopped).
- *
- * With no programmed rate it cannot form the interval and reports not-healthy
- * rather than fall back to a weaker test; @current_rate is always set while a
- * stream is recovering.
- */
-static bool jockey3_stream_streaming_healthy(struct jockey3_chip *chip,
-					     const struct jockey3_pcm_urb_stream *urb_stream)
-{
-	bool is_playback = urb_stream == &chip->playback;
-	const char *type = is_playback ? "Playback" : "Capture";
-	u64 first = atomic64_read(&urb_stream->first_callback_time);
-	u64 last = atomic64_read(&urb_stream->last_callback_time);
-	int n = atomic_read(&urb_stream->completions_since_start);
-	unsigned int rate = READ_ONCE(chip->current_rate);
-	u64 min_interval, span, floor;
-
-	/* Not enough completions yet to judge -- the common "still warming up"
-	 * state during the poll, kept silent so it does not flood the log.
-	 */
-	if (n < JOCKEY3_HEALTHY_MIN_COMPLETIONS || !first || last <= first)
-		return false;
-
-	min_interval = jockey3_min_urb_interval_ns(urb_stream, rate, is_playback);
-	if (!min_interval) {
-		dev_dbg_ratelimited(&chip->intf0->dev,
-				    "%s health: no programmed rate, cannot judge cadence\n", type);
-		return false;
-	}
-
-	span = last - first;
-	floor = (u64)(n - 1) * (min_interval >> 1);
-	if (span < floor) {
-		dev_dbg_ratelimited(&chip->intf0->dev,
-				    "%s health: %d completions in %llu us spans < %llu us floor -- still trickle\n",
-				    type, n, div_u64(span, NSEC_PER_USEC),
-				    div_u64(floor, NSEC_PER_USEC));
-		return false;
-	}
-
-	if (ktime_get_mono_fast_ns() - last >
-	    JOCKEY3_LIVENESS_WINDOW_NS(READ_ONCE(urb_stream->n_shift))) {
-		dev_dbg_ratelimited(&chip->intf0->dev,
-				    "%s health: cadence plausible but last completion is stale\n",
-				    type);
-		return false;
-	}
-
-	dev_dbg(&chip->intf0->dev,
-		"%s health: streaming -- %d completions, ~%llu us/URB (min %llu us)\n",
-		type, n, div_u64(span, (u64)(n - 1) * NSEC_PER_USEC),
-		div_u64(min_interval, NSEC_PER_USEC));
-	return true;
-}
-
-/* Hold the watchdog's next ladder for a direction off, and lengthen the hold */
-static void jockey3_watchdog_back_off(struct jockey3_pcm_urb_stream *urb_stream)
-{
-	atomic64_set(&urb_stream->retry_at, ktime_get_mono_fast_ns() +
-		     (u64)urb_stream->retry_backoff_ms * NSEC_PER_MSEC);
-	urb_stream->retry_backoff_ms = min(urb_stream->retry_backoff_ms * 2,
-					   JOCKEY3_WATCHDOG_RETRY_MAX_MS);
-}
-
-/*
- * Whether @direction has yet to stream steadily through the hold its last
- * ladder imposed, counting only a direction the watchdog recovers at all:
- * Playback always, Capture only while open. See jockey3_watchdog_check().
- */
-static bool jockey3_watchdog_retry_pending(struct jockey3_chip *chip, const int direction)
-{
-	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
-
-	if (!atomic64_read(&urb_stream->retry_at))
-		return false;
-	if (direction == SNDRV_PCM_STREAM_PLAYBACK)
-		return true;
-
-	guard(spinlock_irqsave)(&urb_stream->lock);
-	return urb_stream->substream;
-}
-
-/**
- * jockey3_watchdog_check() - one direction's share of a watchdog tick
- * @chip: driver state
- * @direction: SNDRV_PCM_STREAM_PLAYBACK or SNDRV_PCM_STREAM_CAPTURE
- *
- * Reports a direction that has stopped completing URBs and recovers it, at
- * once on the onset and then with backoff for as long as the stall lasts (see
- * JOCKEY3_WATCHDOG_RETRY_MIN_MS) -- the only path that catches a stall mid-stream, with no PCM
- * ioctl to hand it to. Gated as jockey3_pcm_hw_params() gates its own capture
- * recovery: Playback always recovers because it carries MIDI OUT; Capture only
- * if a capture stream is open, since the ladder restarts the shared ring and
- * an idle Capture stall would glitch working Playback for no visible gain. It
- * is logged and left for the next capture open.
- *
- * Logging is edge-triggered, one line per stall start and end; a restart
- * ends a stall, so a device that stays down logs once per recovery attempt.
- * The measured age is reported rather than the threshold, since the poll interval would
- * only bound it to one tick.
- *
- * An unplugged device is left alone: usb_disconnect() marks it
- * USB_STATE_NOTATTACHED before it unbinds the interfaces, and in that window a
- * stall is the device leaving, not something to log or recover. Before the
- * hub notices, an unplug looks exactly like a wedge and is treated as one.
- *
- * Deliberately does not gate on urbs_in_flight: endpoints disabled underneath
- * the driver leave nothing in flight, which is the case that must not go
- * unnoticed. The count is reported as evidence -- a full ring means
- * "submitted, never returned", an empty one "nothing could be submitted".
- *
- * The onset tags itself "startup" if the direction has not completed a
- * single URB since its last start -- caught once the start grace has run
- * out -- and "steady-state" otherwise. Only "steady-state" is a real
- * mid-stream fault.
- *
- * Time-based rather than keyed off the first completion: at low N a restart
- * can complete an URB within under a millisecond, a hardware FIFO draining
- * rather than the pipeline catching up, so an early completion must not end
- * the grace. jockey3_stream_streaming_healthy() applies the same reasoning in
- * the recovery ladder.
- */
-static void jockey3_watchdog_check(struct jockey3_chip *chip, const int direction)
-{
-	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
-	const char *type = direction == SNDRV_PCM_STREAM_PLAYBACK ? "Playback" : "Capture";
-	bool log_onset = false, log_recovery = false, stalled = false;
-	u64 now, last, started, age_ns, outage_ns = 0;
-	u64 threshold_ms = JOCKEY3_WATCHDOG_STALL_MS;
-	unsigned int grace_ms = jockey3_start_grace_ms();
-	bool open = false, startup = false;
-
-	if (chip->dev->state == USB_STATE_NOTATTACHED)
-		return;
-
-	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
-		/*
-		 * One flag covers every deliberate stop -- rate change, suspend,
-		 * pre_reset and teardown all reach jockey3_stop_urbs(). Checked
-		 * before now/last/age_ns are sampled, not after: this tick can
-		 * have been sitting on system_long_wq for a while before it got
-		 * to run, and a stop+restart cycle -- which routinely takes on
-		 * the order of 100 ms, far longer than this spinlock is ever
-		 * held -- can complete inside that wait. Sampling first and
-		 * checking stopping second, as this used to, let a tick whose
-		 * data predated the stop act on it once stopping had already
-		 * gone false again, misreporting a rate change's own deliberate
-		 * silence as a stall. See re/rate_change_stall.md for the
-		 * hardware traces this closed.
-		 */
-		if (urb_stream->stopping) {
-			urb_stream->stall_reported = false;
-			return;
-		}
-
-		/*
-		 * Read both candidate baselines before sampling @now, whichever
-		 * one ends up used below: a completion landing on another CPU
-		 * between reading a baseline and reading @now would otherwise let
-		 * "now - last" underflow to a u64 near its max instead of going
-		 * negative. Reading both first guarantees @now is taken no
-		 * earlier than either.
-		 */
-		started = atomic64_read(&urb_stream->urbs_started_time);
-		last = atomic64_read(&urb_stream->last_callback_time);
-		now = ktime_get_mono_fast_ns();
-
-		if (!started)
-			return;		/* never started; nothing to watch yet */
-
-		if (now - started < (u64)grace_ms * NSEC_PER_MSEC) {
-			/*
-			 * Still inside the fixed post-restart grace window --
-			 * measured from urbs_started_time regardless of whether
-			 * last_callback_time has already advanced. See this
-			 * function's kernel-doc for why an early completion is
-			 * not treated as proof the window is over.
-			 */
-			last = started;
-			threshold_ms = grace_ms;
-		} else if (!last) {
-			/* Past the grace window and still never completed once */
-			last = started;
-			startup = true;
-		}
-
-		age_ns = now - last;
-
-		open = urb_stream->substream;
-
-		if (age_ns > threshold_ms * NSEC_PER_MSEC) {
-			stalled = true;
-			if (!urb_stream->stall_reported) {
-				urb_stream->stall_reported = true;
-				urb_stream->stall_since = last;
-				log_onset = true;
-			}
-		} else if (urb_stream->stall_reported) {
-			urb_stream->stall_reported = false;
-			/*
-			 * @last is the completion that ended the outage and
-			 * @stall_since the one before it started, so the
-			 * difference is the true gap rather than a rounding of
-			 * it to the poll interval.
-			 */
-			outage_ns = last - urb_stream->stall_since;
-			log_recovery = true;
-		}
-	}
-
-	if (log_onset) {
-		dev_warn(&chip->intf0->dev,
-			 "%s URB stream stalled: no completion for %llu ms (%d URBs in flight, substream %s, %s)\n",
-			 type, div_u64(age_ns, NSEC_PER_MSEC),
-			 atomic_read(&urb_stream->urbs_in_flight),
-			 open ? "open" : "idle",
-			 startup ? "startup" : "steady-state");
-		if (startup)
-			dev_dbg(&chip->intf0->dev,
-				"%s stream completed nothing within the %s start grace (%u ms)\n",
-				type,
-				READ_ONCE(chip->warm_start) ? "warm" : "cold", grace_ms);
-	} else if (log_recovery) {
-		dev_warn(&chip->intf0->dev, "%s URB stream recovered after %llu ms\n",
-			 type, div_u64(outage_ns, NSEC_PER_MSEC));
-	}
-
-	/*
-	 * Completing URBs past the start grace is steady streaming, and only
-	 * enough of it resets the backoff: as long as the hold the next ladder
-	 * would impose. A device that comes back for a moment after each
-	 * restart and then stalls again would otherwise reset it every round
-	 * and be retried at the pace of the start grace. Anything short of
-	 * steady streaming, a restart included, ends the run.
-	 *
-	 * The futile-reset count is the device's, so it is cleared only once
-	 * the other direction has got through its hold as well. Playback keeps
-	 * streaming through a Capture wedge, and from its own run alone it
-	 * would clear the count inside Capture's much longer hold: first once
-	 * recovery has stopped, then after every reset that follows, so a
-	 * wedged Capture would be reset at its backoff cap for good.
-	 */
-	if (!stalled && threshold_ms == JOCKEY3_WATCHDOG_STALL_MS) {
-		if (!urb_stream->steady_since) {
-			urb_stream->steady_since = now;
-		} else if (now - urb_stream->steady_since >=
-			   (u64)urb_stream->retry_backoff_ms * NSEC_PER_MSEC) {
-			urb_stream->retry_backoff_ms = JOCKEY3_WATCHDOG_RETRY_MIN_MS;
-			atomic64_set(&urb_stream->retry_at, 0);
-			if (!jockey3_watchdog_retry_pending(chip,
-							    direction == SNDRV_PCM_STREAM_PLAYBACK ?
-							    SNDRV_PCM_STREAM_CAPTURE :
-							    SNDRV_PCM_STREAM_PLAYBACK))
-				jockey3_recovery_rearm(chip);
-		}
-		return;
-	}
-	urb_stream->steady_since = 0;
-
-	if (!stalled || (direction != SNDRV_PCM_STREAM_PLAYBACK && !open) ||
-	    now < atomic64_read(&urb_stream->retry_at))
-		return;
-
-	/*
-	 * On every stalled tick once the backoff allows, not only on the onset:
-	 * a ladder that did not bring the stream back leaves it stalled, and
-	 * the restart inside it opens a fresh onset only after the grace, which
-	 * would otherwise retry at that pace for as long as the device is down.
-	 */
-	jockey3_recover_urb_stream(chip, direction, "watchdog");
-
-	/*
-	 * Both directions: the ladder restarted the shared ring, so the other
-	 * one, if it is down too, has had its attempt as well. Otherwise it
-	 * would climb a ladder of its own once the restart's grace ran out,
-	 * and a wedged device would see two per round.
-	 */
-	dev_dbg(&chip->intf0->dev,
-		"%s: next watchdog recovery no sooner than %u ms from now\n",
-		type, urb_stream->retry_backoff_ms);
-	jockey3_watchdog_back_off(&chip->playback);
-	jockey3_watchdog_back_off(&chip->capture);
-}
-
-/**
- * jockey3_watchdog_work() - periodic URB liveness check
- * @work: the chip's watchdog_work
- *
- * Every error path in this driver hangs off a URB completion, so a device that
- * simply stops completing URBs is invisible to all of them: nothing runs, so
- * nothing is logged. A playback stream in that state does not even produce an
- * xrun, because the hardware pointer never advances far enough to overtake the
- * application. This is the only place that can notice such a silence, which is
- * why it runs for the device's whole lifetime rather than only while a PCM
- * stream is open -- the URBs do too, since MIDI OUT rides in every playback
- * packet and there is no idle state in which "no completions" is legitimate.
- *
- * Acts as well as detects: jockey3_watchdog_check() calls
- * jockey3_recover_urb_stream() on a stall, backing off while it lasts: the
- * only place recovery can be triggered without some PCM ioctl (hw_params,
- * prepare) re-entering the driver first -- necessary because a long-running,
- * uninterrupted stream never re-enters otherwise, and ALSA core's own
- * wait_for_avail() (sound/core/pcm_lib.c) times out the open substream with
- * -EIO on its own schedule regardless of whether this driver ever notices.
- * jockey3_watchdog_arm()'s cadence tightens while a PCM stream is open, for
- * exactly this reason.
- *
- * Calling into jockey3_recover_urb_stream() from here is safe even though it
- * calls jockey3_stop_urbs(), which disarms this same work item: the disarm is
- * the non-sync cancel_delayed_work(), which never blocks and only prevents a
- * future queueing -- it does not affect the tick that is already running
- * (this one). The reset jockey3_recover_urb_stream() may queue runs on
- * system_wq (chip->reset_work), not system_long_wq where this tick runs, so
- * the two cannot serialize behind each other; and rate_mutex is not held
- * across the wait for that reset (jockey3_recover_urb_stream() drops it
- * first), which is what lets jockey3_pre_reset()/jockey3_post_reset() take
- * the mutex themselves and complete while this tick is blocked waiting.
- */
-static void jockey3_watchdog_work(struct work_struct *work)
-{
-	struct jockey3_chip *chip = container_of(to_delayed_work(work),
-						 struct jockey3_chip, watchdog_work);
-
-	/*
-	 * Suspend as well as teardown. jockey3_suspend() waits for a running
-	 * tick and stops it requeueing, but jockey3_pcm_prepare() can still
-	 * arm one on a suspended device, which must not then keep ticking for
-	 * the whole suspend -- every check below bails out on the suspended
-	 * flag anyway. Resume re-arms via jockey3_start_urbs().
-	 */
-	if (jockey3_is_disconnected(chip) || jockey3_is_suspended(chip))
-		return;
-
-	/*
-	 * A reset stops and restarts the URBs from the USB core's own workqueue.
-	 * Sampling in the middle of that would report a stall that is both
-	 * expected and already being dealt with.
-	 */
-	if (!jockey3_is_resetting(chip)) {
-		jockey3_watchdog_check(chip, SNDRV_PCM_STREAM_PLAYBACK);
-		jockey3_watchdog_check(chip, SNDRV_PCM_STREAM_CAPTURE);
-	}
-
-	jockey3_watchdog_arm(chip);
-}
-
-/*
- * Poll a stream for up to timeout_ms. With @require_healthy false the bar is
- * jockey3_check_urb_stream_alive() -- "something completed just now", enough
- * for the cold-start paths that only ask whether the ring came up. With it
- * true the bar is jockey3_stream_streaming_healthy(), which a trickle of
- * FIFO-drain completions cannot clear; used where a false pass would skip a
- * USB reset that is needed. Always logs a dev_warn on timeout regardless of
- * whether the caller acts on the result, so stall frequency (Playback and
- * Capture alike) stays trackable in the field via dmesg.
- */
-/*
- * @fresh_start: this wait follows a jockey3_start_urbs() the caller just did, so
- *	the confirmation latency is reported as the time from that restart to the
- *	first completion (@urbs_started_time -> @first_callback_time), not from
- *	when this poll loop happened to begin. The two directions are checked one
- *	after the other, so measuring from loop entry would credit the whole of
- *	the first direction's confirmation to the second direction's start time
- *	and under-report it -- Capture routinely printed "after 0 ms" only
- *	because Playback had already burned the first several ms. Pass false for a
- *	bare .prepare() liveness check on an already-running ring, where
- *	@urbs_started_time is stale and the meaningful number is how long this
- *	call spent polling.
- */
-static bool jockey3_wait_urb_stream_started(struct jockey3_chip *chip, const int direction,
-					    const unsigned int timeout_ms, bool require_healthy,
-					    bool fresh_start)
-{
-	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
-	const char *type = direction == SNDRV_PCM_STREAM_PLAYBACK ? "Playback" : "Capture";
-	u64 since_ns = fresh_start ? atomic64_read(&urb_stream->urbs_started_time) : 0;
-	unsigned long start = jiffies;
-	unsigned long deadline = start + msecs_to_jiffies(timeout_ms);
-	u64 first, last;
-
-	dev_dbg(&chip->intf0->dev, "Waiting up to %u ms for %s to %s\n",
-		timeout_ms, type, require_healthy ? "stream steadily" : "show liveness");
-
-	while (time_before(jiffies, deadline)) {
-		/*
-		 * A device that went down mid-wait completes nothing until it is
-		 * restored; spinning out the grace only delays the caller's next
-		 * decision, which in the recovery path is whether to reset.
-		 */
-		if (jockey3_is_disconnected(chip) || jockey3_is_suspended(chip))
-			return false;
-
-		if (require_healthy ? jockey3_stream_streaming_healthy(chip, urb_stream)
-				    : jockey3_check_urb_stream_alive(urb_stream)) {
-			u64 mark;
-			unsigned int elapsed_ms;
-
-			first = atomic64_read(&urb_stream->first_callback_time);
-			if (since_ns && first >= since_ns)
-				mark = first;
-			else if (since_ns)
-				mark = ktime_get_mono_fast_ns();
-			else
-				mark = 0;
-			elapsed_ms = mark ? div_u64(mark - since_ns, NSEC_PER_MSEC)
-					  : jiffies_to_msecs(jiffies - start);
-
-			dev_dbg(&chip->intf0->dev, "%s confirmed %s after %u ms\n", type,
-				require_healthy ? "streaming" : "alive", elapsed_ms);
-			return true;
-		}
-
-		usleep_range(500, 2000);
-	}
-
-	dev_warn(&chip->intf0->dev, "%s URB has stalled.\n", type);
-
-	/* What the grace saw when it gave up: too few completions is silence or
-	 * trickle, many with a tight first->last span is a burst that stopped.
-	 */
-	first = atomic64_read(&urb_stream->first_callback_time);
-	last = atomic64_read(&urb_stream->last_callback_time);
-	dev_dbg(&chip->intf0->dev,
-		"%s stall detail: %d completions since start, first->last %llu us, %d URBs in flight\n",
-		type, atomic_read(&urb_stream->completions_since_start),
-		(first && last > first) ? div_u64(last - first, NSEC_PER_USEC) : 0,
-		atomic_read(&urb_stream->urbs_in_flight));
-	return false;
-}
-
-/*
- * The body of jockey3_recover_urb_stream(), run while that holds
- * @chip->recovery_in_progress. A function of its own so that every exit,
- * including those from inside the rate_mutex guard, is a plain return
- * rather than a goto to a shared cleanup label.
- */
-static int jockey3_run_recovery_ladder(struct jockey3_chip *chip, const int direction,
-				       const char *context)
-{
-	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
-	const char *type = direction == SNDRV_PCM_STREAM_PLAYBACK ? "Playback" : "Capture";
-	unsigned int grace;
-	int ret;
-
-	dev_warn_ratelimited(&chip->intf0->dev,
-			     "%s stream stalled (%s); restarting URBs to recover\n",
-			     type, context);
-
-	/*
-	 * Even the light restart below discards in-flight buffer state, so
-	 * sample-accuracy is already broken the moment recovery is committed
-	 * to -- report it now rather than waiting to see how far the ladder
-	 * escalates. Both directions, not just @direction: jockey3_stop_urbs()/
-	 * jockey3_start_urbs() below tear down and resubmit the *shared* ring
-	 * unconditionally, so an open sibling substream loses continuity too,
-	 * even though it was never found stalled itself. Found on the bench: an
-	 * open Capture stream died with its own -EIO from ALSA core's
-	 * wait_for_avail() timeout while a Playback-triggered recovery was still
-	 * in flight, because only Playback had been told. jockey3_report_xrun()
-	 * itself is a no-op if a given substream is not open and running, so
-	 * calling it on both unconditionally is safe, and right for every caller:
-	 * the stream jockey3_pcm_prepare() is preparing is not running, but its
-	 * sibling may be.
-	 */
-	jockey3_report_xrun(&chip->playback);
-	jockey3_report_xrun(&chip->capture);
-
-	scoped_guard(mutex, &chip->rate_mutex) {
-		/*
-		 * Something else may have already fixed this while the call above
-		 * was waiting for rate_mutex -- most plausibly
-		 * jockey3_pcm_hw_params()'s own rate-change restart, which holds
-		 * this same mutex across its whole stop/set-rate/start sequence.
-		 * The alive check above this function's entry is stale by the
-		 * time the lock is held; re-checking here is what makes a call
-		 * that raced a legitimate recovery a no-op instead of a second,
-		 * redundant full URB-ring teardown/rebuild landing right on top
-		 * of one that already succeeded. Without this re-check the
-		 * redundant restart can miss its own liveness budget and escalate
-		 * to a full USB reset that a change which had already recovered on
-		 * its own never needed. See re/rate_change_stall.md.
-		 */
-		if (jockey3_check_urb_stream_alive(urb_stream)) {
-			dev_dbg(&chip->intf0->dev,
-				"%s stream came back under rate_mutex (%s); no restart needed\n",
-				type, context);
-			return 0;
-		}
-
-		/*
-		 * Stale for the same reason the alive check above is repeated: a
-		 * tick that blocked here may have been waiting on
-		 * jockey3_suspend() or jockey3_pre_reset(), and wakes to a
-		 * stream that looks dead only because they zeroed the
-		 * timestamps. Restarting on that would submit URBs to a
-		 * suspended device, then escalate to resetting one.
-		 *
-		 * Bailing loses nothing: both paths restart the ring themselves
-		 * on the way back up.
-		 */
-		if (jockey3_is_disconnected(chip) || jockey3_is_suspended(chip) ||
-		    jockey3_is_resetting(chip)) {
-			dev_dbg(&chip->intf0->dev,
-				"%s stream stalled (%s), but the device is being taken down; leaving the restart to the resume path\n",
-				type, context);
-			return 0;
-		}
-
-		jockey3_stop_urbs(chip);
-		jockey3_start_urbs_failed(chip, jockey3_start_urbs(chip, true), context);
-	}
-
-	/*
-	 * Start grace, and the strict health gate: the light restart above was
-	 * of a ring that was streaming moments earlier, so a real resume shows
-	 * a proper completion cadence quickly, while a trickle of implausibly
-	 * fast FIFO-drain completions must NOT count -- passing on those would
-	 * call a ring that is still dead recovered and skip the USB reset below.
-	 */
-	grace = jockey3_start_grace_ms();
-	if (jockey3_wait_urb_stream_started(chip, direction, grace, true, true)) {
-		dev_dbg(&chip->intf0->dev,
-			"%s stream recovered via light URB restart (%s)\n", type, context);
-		return 0;
-	}
-
-	/*
-	 * Re-tested because the restart and grace above take long enough for the
-	 * device to go away underneath them, and escalating then goes badly.
-	 * jockey3_queue_reset() would reinit_completion() over the complete_all()
-	 * that jockey3_disconnect() issues to release waiters, and block the full
-	 * timeout on a reset that will never come. Ahead of the budget, so this
-	 * spends no attempt.
-	 *
-	 * Suspended as well as disconnected, and this is not the same check as
-	 * the one under rate_mutex above. That one covers a tick that arrives
-	 * after jockey3_suspend() has run. A tick which passed it earlier, while
-	 * the device was still live, is legitimately mid-recovery and reaches
-	 * here only after its grace has elapsed -- by which time suspend may have
-	 * happened. Resetting from there was observed to queue a reset the
-	 * suspended device could not complete, leaving the resume path waiting
-	 * out jockey3_wait_for_reset_completion() twice over.
-	 *
-	 * Racy by construction -- either state arriving just after the test still
-	 * hits it. The timeout bounds that; closing it properly would mean
-	 * holding jockey3_disconnect() off across the queue and the wait for the
-	 * reset, and it must not block for that long.
-	 */
-	if (jockey3_is_disconnected(chip) || jockey3_is_suspended(chip)) {
-		dev_dbg(&chip->intf0->dev,
-			"%s stream still stalled after URB restart, but the device is down; not resetting (%s)\n",
-			type, context);
-		/* Suspended is not gone: the resume path restarts the ring */
-		return jockey3_is_disconnected(chip) ? -ENODEV : 0;
-	}
-
-	if (!jockey3_recovery_budget_take(chip)) {
-		dev_err(&chip->intf0->dev,
-			"%s stream still stalled after URB restart; recovery budget exhausted, not resetting (%s)\n",
-			type, context);
-		return 0;
-	}
-
-	dev_warn(&chip->intf0->dev,
-		 "%s stream still stalled after URB restart; queuing full USB reset (%s), attempt %d/%d in window\n",
-		 type, context, atomic_read(&chip->recovery_attempts),
-		 JOCKEY3_RECOVERY_MAX_ATTEMPTS);
-	atomic_inc(&chip->futile_resets);
-	jockey3_queue_reset(chip);
-
-	/*
-	 * Not jockey3_wait_for_reset_completion(): its RESETTING fast path would
-	 * read @reset_rc without the ordering the completion gives.
-	 */
-	ret = jockey3_wait_reset_done(chip);
-	if (ret < 0)
-		return ret;
-
-	if (chip->reset_rc) {
-		if (jockey3_err_device_gone(chip->reset_rc)) {
-			dev_dbg(&chip->intf0->dev,
-				"%s stream: device did not come back from the USB reset (%s)\n",
-				type, context);
-			return -ENODEV;
-		}
-		dev_warn(&chip->intf0->dev,
-			 "%s stream still stalled after URB restart; full USB reset not performed or failed: %d (%s)\n",
-			 type, chip->reset_rc, context);
-		return 0;
-	}
-
-	/* A wait that a suspend cut short says nothing about the hardware */
-	grace = jockey3_start_grace_ms();
-	if (jockey3_wait_urb_stream_started(chip, direction, grace, false, true))
-		dev_dbg(&chip->intf0->dev,
-			"%s stream recovered after full USB reset (%s)\n", type, context);
-	else if (!jockey3_is_suspended(chip))
-		dev_err(&chip->intf0->dev,
-			"%s stream still stalled after full USB reset; hardware may need power-cycling (%s)\n",
-			type, context);
-
-	return 0;
-}
-
-/**
- * jockey3_recover_urb_stream() - bring a stalled direction back
- * @chip: driver state
- * @direction: SNDRV_PCM_STREAM_PLAYBACK or SNDRV_PCM_STREAM_CAPTURE
- * @context: short description of what found the stall, for the log
- *
- * Shared by jockey3_pcm_hw_params()'s post-rate-change check,
- * jockey3_pcm_prepare()'s liveness check and jockey3_watchdog_check()'s
- * mid-stream detection. Every call site confirms the stall first, and a
- * direction found alive at entry returns immediately, so two sequential calls
- * for one stall are cheap.
- *
- * Concurrent calls need more: two can both pass the alive check before either
- * restarts anything, then run competing stop/start sequences or resets.
- * @chip->recovery_in_progress closes that -- one ladder at a time, chip-wide.
- * Without it a watchdog tick and a racing jockey3_pcm_prepare() retry collide
- * and produce -EPROTO on every endpoint, needing a re-enumeration to clear.
- *
- * Ladder: a lightweight URB stop/start, then a full USB reset if that did not
- * take, run on @chip->reset_work and awaited rather than calling
- * usb_reset_device() from ioctl context -- see
- * jockey3_wait_for_reset_completion() for why. The reset step is gated on
- * jockey3_recovery_budget_take(), so a chip that keeps stalling is not reset
- * in a tight loop.
- *
- * Once recovery is committed to, an xrun is reported on both directions,
- * not only @direction: the ring the ladder restarts is shared.
- *
- * The onset line is ratelimited: jockey3_pcm_prepare() runs on every xrun
- * recovery, so a client looping on a wedged stream re-enters here several
- * times a second, and the budget bounds resets, not log lines.
- *
- * Return: 0 if the direction is confirmed alive, recovery gave up and logged
- * why (still non-fatal to the caller), a concurrent call already had this
- * in hand, which jockey3_pcm_prepare() and jockey3_pcm_hw_params() then
- * wait out, or the device is suspended and resume restarts the ring; -ENODEV
- * if the device is gone; or -EAGAIN if a reset was queued but did not
- * complete in time.
- */
-static int jockey3_recover_urb_stream(struct jockey3_chip *chip, const int direction,
-				      const char *context)
-{
-	struct jockey3_pcm_urb_stream *urb_stream = jockey3_get_pcm_urb_stream(chip, direction);
-	const char *type = direction == SNDRV_PCM_STREAM_PLAYBACK ? "Playback" : "Capture";
-	int ret;
-
-	if (jockey3_is_disconnected(chip))
-		return -ENODEV;
-
-	/*
-	 * jockey3_wait_urb_stream_started() gives up on a suspended device, so
-	 * a caller can arrive here having confirmed a "stall" that is only the
-	 * suspend. Nothing to recover: resume restarts the ring.
-	 */
-	if (jockey3_is_suspended(chip))
-		return 0;
-
-	if (jockey3_check_urb_stream_alive(urb_stream))
-		return 0;
-
-	if (atomic_read(&chip->futile_resets) >= JOCKEY3_RECOVERY_MAX_FUTILE_RESETS) {
-		if (atomic_cmpxchg(&chip->futile_resets, JOCKEY3_RECOVERY_MAX_FUTILE_RESETS,
-				   JOCKEY3_RECOVERY_MAX_FUTILE_RESETS + 1) ==
-		    JOCKEY3_RECOVERY_MAX_FUTILE_RESETS)
-			dev_err(&chip->intf0->dev,
-				"Device not responding after %d USB resets; recovery stopped until it is opened again, resumed or replugged\n",
-				JOCKEY3_RECOVERY_MAX_FUTILE_RESETS);
-		return 0;
-	}
-
-	if (atomic_cmpxchg(&chip->recovery_in_progress, 0, 1) != 0) {
-		dev_dbg(&chip->intf0->dev,
-			"%s stream stalled (%s); another recovery is already in progress, skipping\n",
-			type, context);
-		return 0;
-	}
-
-	ret = jockey3_run_recovery_ladder(chip, direction, context);
-	/* Fully ordered, as wake_up_var() requires; see jockey3_wait_for_recovery() */
-	atomic_xchg(&chip->recovery_in_progress, 0);
-	wake_up_var(&chip->recovery_in_progress);
-	return ret;
 }
 
 /*
@@ -3039,8 +1638,6 @@ static int jockey3_pcm_open(struct snd_pcm_substream *substream)
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
-
-	jockey3_recovery_rearm(chip);
 
 	runtime->hw = substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
 		      jockey3_pcm_hw_playback : jockey3_pcm_hw_capture;
@@ -3153,167 +1750,24 @@ static int jockey3_pcm_sync_stop(struct snd_pcm_substream *substream)
 	return 0;
 }
 
-/**
- * jockey3_wait_for_recovery() - wait out a recovery ladder in flight
- * @chip: driver state
- * @waited: set to whether a ladder was running when this was called
- *
- * jockey3_recover_urb_stream() declines while another ladder runs, and a
- * stream found alive never calls it at all, so neither tells the caller that
- * a ladder may still be restarting the shared ring or resetting the device.
- * This waits until it has finished; the ladder clears the flag only once its
- * reset, if any, has completed.
- *
- * Bounded by the longest a ladder can take: two start graces and the
- * one-second reset wait, plus headroom for rate_mutex.
- *
- * Return: 0, %-EAGAIN if the ladder did not finish in that time, or %-ENODEV
- * if the device went away meanwhile.
- */
-static int jockey3_wait_for_recovery(struct jockey3_chip *chip, bool *waited)
-{
-	*waited = atomic_read(&chip->recovery_in_progress);
-
-	if (!wait_var_event_timeout(&chip->recovery_in_progress,
-				    !atomic_read_acquire(&chip->recovery_in_progress),
-				    msecs_to_jiffies(2 * jockey3_start_grace_ms() + 2000))) {
-		dev_warn(&chip->intf0->dev, "Timeout waiting for stream recovery\n");
-		return -EAGAIN;
-	}
-	if (jockey3_is_disconnected(chip))
-		return -ENODEV;
-
-	return 0;
-}
-
-/*
- * jockey3_pcm_prepare()'s liveness check of the direction being prepared, and
- * the recovery if it fails. A function of its own because prepare may need it
- * twice; see there.
- */
-static int jockey3_pcm_check_stream(struct jockey3_chip *chip,
-				    struct snd_pcm_substream *substream)
-{
-	struct jockey3_pcm_urb_stream *urb_stream =
-		jockey3_get_pcm_urb_stream(chip, substream->stream);
-	const char *context;
-	bool stalled;
-
-	/*
-	 * Taking rate_mutex here serializes against an in-flight rate change in
-	 * jockey3_pcm_hw_params(), which holds it across the whole stop/set/start
-	 * sequence -- so the liveness below is sampled from a settled state
-	 * rather than from the middle of a URB restart.
-	 */
-	scoped_guard(mutex, &chip->rate_mutex) {
-		if (jockey3_is_disconnected(chip))
-			return -ENODEV;
-
-		/*
-		 * Either direction may have been left stalled by an earlier rate
-		 * change that happened while this stream was not open (see
-		 * jockey3_pcm_hw_params()). Catch it here, before the stream that
-		 * is being prepared starts relying on it.
-		 *
-		 * This single sample is only a hint. jockey3_check_urb_stream_alive()'s
-		 * window is scaled to always span a handful of packet intervals
-		 * regardless of N (JOCKEY3_LIVENESS_WINDOW_NS()), but a handful is
-		 * still not many -- one preemption is enough to make a healthy
-		 * stream read as dead -- and .prepare runs on every xrun recovery,
-		 * where acting on a false positive would disrupt a working stream.
-		 * What it flags is confirmed below before anything is done about it.
-		 */
-		stalled = !jockey3_check_urb_stream_alive(urb_stream);
-	}
-
-	/*
-	 * Confirm, and recover, outside rate_mutex on purpose: polling would
-	 * otherwise hold the mutex for a whole start grace, and recovery may
-	 * escalate to a queued USB reset, whose jockey3_pre_reset() and
-	 * jockey3_post_reset() need to acquire the mutex themselves to complete.
-	 * Start grace and the plain alive check: this is a stream being
-	 * (re)opened, not a warm restart of one that was just running.
-	 */
-	if (stalled)
-		stalled = !jockey3_wait_urb_stream_started(chip, substream->stream,
-							  jockey3_start_grace_ms(), false,
-							  false);
-	if (!stalled)
-		return 0;
-
-	context = substream->stream == SNDRV_PCM_STREAM_CAPTURE ?
-		"opening a capture stream" : "preparing a playback stream";
-	return jockey3_recover_urb_stream(chip, substream->stream, context);
-}
-
 static int jockey3_pcm_prepare(struct snd_pcm_substream *substream)
 {
 	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
 	struct jockey3_pcm_urb_stream *urb_stream =
 		jockey3_get_pcm_urb_stream(chip, substream->stream);
-	bool waited;
-	int ret;
 
 	dev_dbg(&chip->intf0->dev, "PCM prepare stream %d\n", substream->stream);
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
 
-	ret = jockey3_wait_for_reset_completion(chip);
-	if (ret < 0)
-		return ret;
-
-	ret = jockey3_pcm_check_stream(chip, substream);
-	if (ret < 0)
-		return ret;
-
-	/*
-	 * Do not return into a recovery ladder that is still in flight,
-	 * whoever runs it. The ladder reports its xrun once, when it commits,
-	 * so a stream started after that would ride the ladder's later URB
-	 * restart or USB reset untold, and with a small buffer ALSA core's
-	 * wait_for_avail() timeout, about 1.1 buffer times, turns that gap into
-	 * -EIO.
-	 *
-	 * A stream that passes this check just before the ladder takes the
-	 * flag is normally running by the time the ladder reports, so it is
-	 * told. Missed is only one whose START ioctl comes after that report:
-	 * a window no wider than the gap from .prepare returning to START,
-	 * left open rather than serializing .trigger against the ladder.
-	 */
-	ret = jockey3_wait_for_recovery(chip, &waited);
-	if (ret < 0)
-		return ret;
-
-	/*
-	 * Nor into a device reset. One started from outside this driver after
-	 * the wait at the top makes the ladder bail without restarting
-	 * anything, leaving that to jockey3_post_reset(), and the stream would
-	 * start on a device that is still mid-reset.
-	 */
-	ret = jockey3_wait_for_reset_completion(chip);
-	if (ret < 0)
-		return ret;
-
-	/*
-	 * A ladder someone else ran verifies only the direction it was called
-	 * for, so this one can still be stalled. Check it once more. Only
-	 * once: a ladder that starts meanwhile is waited out, not chased.
-	 */
-	if (waited) {
-		ret = jockey3_pcm_check_stream(chip, substream);
-		if (!ret)
-			ret = jockey3_wait_for_recovery(chip, &waited);
-		if (ret < 0)
-			return ret;
-	}
-
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
+		/* Nothing would move its data; see jockey3_stall_check() */
+		if (urb_stream->stalled)
+			return -EIO;
+
 		urb_stream->dma_off = 0;
 		urb_stream->period_off = 0;
 	}
-
-	/* The stream is about to run: move the tick to its deadline */
-	jockey3_watchdog_arm(chip);
 	return 0;
 }
 
@@ -3447,19 +1901,20 @@ static void jockey3_pcm_set_n(struct jockey3_chip *chip, struct snd_pcm_substrea
  * @chip: driver state
  * @substream: the substream asking for the rate
  * @rate: the requested rate in Hz
- * @changed: set true if the hardware was actually reprogrammed
  *
- * Split out of jockey3_pcm_hw_params() because nesting two scoped_guard()
- * blocks in one scope shadows the guard's own variable and trips -Wshadow.
+ * Stops the URBs, programs the rate and starts them again, unless the hardware
+ * is at @rate already. Nothing here waits for the streams to come back: a ring
+ * that stays silent afterwards is reported by jockey3_stall_work().
+ *
  * Call with the USB device lock held; see the call site for why.
  *
- * Return: 0 on success or if the rate already matched (@changed stays false),
- * %-EBUSY if the other direction holds a different rate, %-ENODEV if the device
- * is gone, or the error from programming the rate.
+ * Return: 0 on success or if the rate already matched, %-EBUSY if the other
+ * direction holds a different rate, %-ENODEV if the device is gone, or the
+ * error from programming the rate or from restarting the URBs.
  */
 static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
 				   struct snd_pcm_substream *substream,
-				   unsigned int rate, bool *changed)
+				   unsigned int rate)
 {
 	int ret;
 
@@ -3489,8 +1944,6 @@ static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
 		return 0;
 	}
 
-	*changed = true;
-
 	/*
 	 * The other direction already holds the rate. The ALSA core
 	 * should have enforced the constraint from jockey3_pcm_open(),
@@ -3499,7 +1952,7 @@ static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
 	 * only now asks for a rate the other direction has since fixed.
 	 */
 	if (jockey3_rate_committed_streams(chip) > 0) {
-		dev_err(&chip->intf0->dev,
+		dev_dbg(&chip->intf0->dev,
 			"Cannot change rate to %u while the other stream holds %u\n",
 			rate, chip->current_rate);
 		return -EBUSY;
@@ -3517,22 +1970,17 @@ static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
 			dev_err(&chip->intf0->dev,
 				"Rate change to %u failed: %d\n", rate, ret);
 		/*
-		 * The rate change is what left the endpoints disabled if
-		 * they are, so this restart is the one most likely to
-		 * come back -ENOENT. Report it before returning the rate
-		 * error, which would otherwise be the only thing seen.
+		 * Best effort, at whatever rate the device is left at;
+		 * jockey3_start_urbs() logs what it could not submit.
 		 */
-		jockey3_start_urbs_failed(chip, jockey3_start_urbs(chip, false),
-					  "a failed rate change");
+		jockey3_start_urbs(chip);
 		return ret;
 	}
 
 	jockey3_set_current_rate(chip, rate);
 	jockey3_set_rate_committed(chip, substream->stream, true);
 
-	jockey3_start_urbs_failed(chip, jockey3_start_urbs(chip, false), "a rate change");
-
-	return 0;
+	return jockey3_start_urbs(chip);
 }
 
 static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
@@ -3540,41 +1988,12 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 {
 	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int rate = params_rate(hw_params);
-	bool playback_alive, capture_alive, capture_open;
-	bool rate_changed = false;
-	bool waited;
-	unsigned int grace;
-	int ret = 0;
 
 	dev_dbg(&chip->intf0->dev, "PCM hw_params rate %u, rate_committed_streams %d\n",
 		rate, jockey3_rate_committed_streams(chip));
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
-
-	/*
-	 * A previous call may have left a stall-recovery reset in flight (see
-	 * jockey3_recover_urb_stream(), called below). Without this, a rate
-	 * change arriving before that reset completes runs jockey3_set_rate()
-	 * and the URB restart against a device that is mid-reset, which fails
-	 * outright instead of recovering. jockey3_pcm_prepare() waits for the
-	 * same reason.
-	 */
-	ret = jockey3_wait_for_reset_completion(chip);
-	if (ret < 0)
-		return ret;
-
-	/*
-	 * Nor while a recovery ladder runs. One in its start grace has dropped
-	 * rate_mutex, and a rate change stopping the URBs under it makes the
-	 * ladder's health check fail and escalate to a USB reset nothing
-	 * needed. Before the device lock below, which a ladder's queued reset
-	 * needs. A ladder that starts after this wait is not excluded; that
-	 * would take turning its flag into a lock.
-	 */
-	ret = jockey3_wait_for_recovery(chip, &waited);
-	if (ret < 0)
-		return ret;
 
 	/* Independent of rate and of whether it changes; see jockey3_pcm_set_n() */
 	jockey3_pcm_set_n(chip, substream, hw_params);
@@ -3585,97 +2004,14 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 	 * else; both reach remove_intf_ep_devs(), whose only guard is the
 	 * unlocked bitfield intf->ep_devs_created.
 	 *
-	 * Three constraints fix where it goes. It cannot move down into
-	 * ploytec_initialize_device(): probe, disconnect and the reset callbacks
-	 * already hold it and it is not recursive. It must be dropped before the
-	 * recovery below, which can queue a reset that needs this same lock. And
-	 * it goes outside rate_mutex, the order pre_reset()/post_reset() use.
-	 *
-	 * The watchdog must never take it: jockey3_disconnect() holds it while
-	 * waiting in cancel_delayed_work_sync().
+	 * The lock cannot move down into ploytec_initialize_device(): that also
+	 * runs from callbacks the USB core makes with the lock already held,
+	 * and it is not recursive. It goes outside rate_mutex, which is the
+	 * order those callbacks take the two in.
 	 */
-	scoped_guard(device, &chip->dev->dev)
-		ret = jockey3_pcm_change_rate(chip, substream, rate, &rate_changed);
-	if (ret < 0)
-		return ret;
-	if (!rate_changed)
-		return 0;
+	guard(device)(&chip->dev->dev);
 
-	/*
-	 * The firmware does not always resume streaming after a rate change, so
-	 * check liveness on both directions and let
-	 * jockey3_recover_urb_stream() force a re-synchronization.
-	 *
-	 * Playback recovers unconditionally -- it carries MIDI OUT, so a stall
-	 * breaks MIDI control. Capture only if a stream is open: an idle
-	 * Capture stall is logged and deferred to the next open, since
-	 * recovering it would glitch working Playback audio.
-	 *
-	 * Outside rate_mutex, because an escalated reset needs pre_reset() and
-	 * post_reset() to take it. Playback goes first: if both died, its
-	 * restart of the shared ring normally brings capture back as well.
-	 *
-	 * Start grace -- a rate change reprograms the endpoints over EP0.
-	 */
-	grace = jockey3_start_grace_ms();
-	playback_alive = jockey3_wait_urb_stream_started(chip, SNDRV_PCM_STREAM_PLAYBACK,
-							 grace, false, true);
-	capture_alive = jockey3_wait_urb_stream_started(chip, SNDRV_PCM_STREAM_CAPTURE,
-							grace, false, true);
-	capture_open = jockey3_stream_is_open(chip, SNDRV_PCM_STREAM_CAPTURE);
-
-	if (!playback_alive || (!capture_alive && capture_open)) {
-		dev_warn(&chip->intf0->dev,
-			 "Rate change to %u Hz left a stream stalled (playback_alive=%d, capture_alive=%d, capture_open=%d); attempting recovery\n",
-			 rate, playback_alive, capture_alive, capture_open);
-
-		if (!playback_alive) {
-			ret = jockey3_recover_urb_stream(chip, SNDRV_PCM_STREAM_PLAYBACK,
-							 "rate change");
-			if (ret < 0)
-				return ret;
-
-			/*
-			 * A ladder already running elsewhere makes the call above
-			 * decline, so wait for it as prepare does. A timeout is
-			 * logged but not returned: the rate is set by now, and
-			 * the next prepare waits again.
-			 */
-			ret = jockey3_wait_for_recovery(chip, &waited);
-			if (ret == -ENODEV)
-				return ret;
-		}
-
-		/*
-		 * Capture was sampled before playback's ladder restarted the
-		 * shared ring. Moments after a restart, the instantaneous check
-		 * a ladder starts with can still read a capture stream that is
-		 * coming up as dead, and run a second ladder for it.
-		 */
-		if (!playback_alive && !capture_alive && capture_open)
-			capture_alive = jockey3_wait_urb_stream_started(chip,
-									SNDRV_PCM_STREAM_CAPTURE,
-									grace, false, true);
-
-		if (!capture_alive && capture_open) {
-			ret = jockey3_recover_urb_stream(chip, SNDRV_PCM_STREAM_CAPTURE,
-							 "rate change");
-			if (ret < 0)
-				return ret;
-
-			ret = jockey3_wait_for_recovery(chip, &waited);
-			if (ret == -ENODEV)
-				return ret;
-		}
-	} else {
-		if (!capture_alive)
-			dev_dbg(&chip->intf0->dev,
-				"Capture URB stalled after rate change to %u Hz, but no capture stream is open; deferring recovery to next capture open\n",
-				rate);
-		dev_dbg(&chip->intf0->dev, "Rate changed to %u successfully\n", rate);
-	}
-
-	return 0;
+	return jockey3_pcm_change_rate(chip, substream, rate);
 }
 
 /*
@@ -3710,7 +2046,6 @@ static int jockey3_midi_in_open(struct snd_rawmidi_substream *substream)
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
 
-	jockey3_recovery_rearm(chip);
 	return 0;
 }
 
@@ -3745,8 +2080,6 @@ static int jockey3_midi_out_open(struct snd_rawmidi_substream *substream)
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
-
-	jockey3_recovery_rearm(chip);
 
 	/*
 	 * Start every session from a clean Running Status state: a writer that
@@ -3855,11 +2188,10 @@ static int jockey3_initialize(struct jockey3_chip *chip, int model)
 		return ret;
 
 	/*
-	 * Fail the probe rather than escalating: a device that cannot accept its
-	 * URBs has no working audio and no MIDI OUT, and queuing a reset against
-	 * one that never started is worse than reporting a clean failure here.
+	 * Fail the probe: a device that cannot accept its URBs has no working
+	 * audio and no MIDI OUT.
 	 */
-	ret = jockey3_start_urbs(chip, false);
+	ret = jockey3_start_urbs(chip);
 	if (ret < 0) {
 		dev_err(&chip->intf0->dev, "Failed to start URBs during initialization: %d\n",
 			ret);
@@ -3891,21 +2223,6 @@ static int jockey3_initialize(struct jockey3_chip *chip, int model)
 static void jockey3_free_resources(struct jockey3_chip *chip)
 {
 	int i;
-
-	/*
-	 * The last fence on the watchdog. jockey3_disconnect()'s sync cancel is
-	 * not enough on its own: a jockey3_start_urbs() already past its
-	 * DISCONNECTED gate arms the watchdog at its tail, under no mutex that
-	 * would exclude the cancel. Here that cannot happen -- private_free runs
-	 * once the card is closed, so every such caller has returned.
-	 */
-	cancel_delayed_work_sync(&chip->watchdog_work);
-
-	/*
-	 * The last fence on the reset work: a ladder in an ioctl that outlived
-	 * jockey3_disconnect() can still queue it, then time out waiting for it.
-	 */
-	cancel_work_sync(&chip->reset_work);
 
 	for (i = 0; i < JOCKEY3_N_URBS; i++) {
 		usb_free_urb(chip->playback.urbs[i]);
@@ -4203,7 +2520,6 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	spin_lock_init(&chip->playback.lock);
 	spin_lock_init(&chip->capture.lock);
 	mutex_init(&chip->rate_mutex);
-	init_completion(&chip->reset_done);
 
 	init_usb_anchor(&chip->playback.anchor);
 	init_usb_anchor(&chip->capture.anchor);
@@ -4222,18 +2538,10 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	card->private_free = jockey3_card_free;
 	/*
 	 * card->private_data is zeroed by snd_card_new(), but be explicit:
-	 * these two are load-bearing for the stop/stall bookkeeping.
+	 * this one is load-bearing for the stop bookkeeping.
 	 */
 	atomic_set(&chip->playback.urbs_in_flight, 0);
 	atomic_set(&chip->capture.urbs_in_flight, 0);
-	atomic64_set(&chip->playback.last_callback_time, 0);
-	atomic64_set(&chip->capture.last_callback_time, 0);
-	atomic64_set(&chip->playback.urbs_started_time, 0);
-	atomic64_set(&chip->capture.urbs_started_time, 0);
-	atomic64_set(&chip->playback.retry_at, 0);
-	atomic64_set(&chip->capture.retry_at, 0);
-	chip->playback.retry_backoff_ms = JOCKEY3_WATCHDOG_RETRY_MIN_MS;
-	chip->capture.retry_backoff_ms = JOCKEY3_WATCHDOG_RETRY_MIN_MS;
 	/*
 	 * Default N until the first hw_params() picks a period-tuned value
 	 * (jockey3_pcm_set_n()); matches the width the URB buffers below are
@@ -4243,8 +2551,7 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	chip->playback.n_pkts = JOCKEY3_PLAYBACK_N;
 	chip->capture.n_shift = ilog2(JOCKEY3_CAPTURE_N);
 	chip->capture.n_pkts = JOCKEY3_CAPTURE_N;
-	INIT_DELAYED_WORK(&chip->watchdog_work, jockey3_watchdog_work);
-	INIT_WORK(&chip->reset_work, jockey3_reset_work);
+	INIT_DELAYED_WORK(&chip->stall_work, jockey3_stall_work);
 
 	chip->xfer_buf = kmalloc(USB_XFER_BUF_SIZE, GFP_KERNEL);
 	if (!chip->xfer_buf) {
@@ -4295,11 +2602,10 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 
 err_free_card:
 	/*
-	 * Same order as jockey3_disconnect(): latch DISCONNECTED so a watchdog
-	 * tick cannot re-arm itself, wait for any tick already running, kill the
-	 * URBs, and only then let go of interface 1 and the card. All of it is
-	 * safe on a half-built chip -- the locks, anchors and work item are
-	 * initialized above with no failure point between, and everything
+	 * Same order as jockey3_disconnect(): latch DISCONNECTED, kill the URBs,
+	 * and only then let go of interface 1 and the card. All of it is safe on
+	 * a half-built chip -- the locks, anchors and work item are initialized
+	 * above with no failure point between, and everything
 	 * jockey3_free_resources() touches is NULL until it is allocated.
 	 *
 	 * snd_card_free_when_closed() rather than snd_card_free(), as in
@@ -4314,9 +2620,8 @@ err_free_card:
 	 */
 	usb_set_intfdata(intf, NULL);
 	set_bit(JOCKEY3_FLAG_DISCONNECTED, &chip->flags);
-	cancel_delayed_work_sync(&chip->watchdog_work);
-	cancel_work_sync(&chip->reset_work);
-	jockey3_stop_urbs(chip);
+	scoped_guard(mutex, &chip->rate_mutex)
+		jockey3_stop_urbs(chip);
 	usb_driver_release_interface(&jockey3_driver, intf1);
 	snd_card_free_when_closed(card);
 	return ret;
@@ -4351,30 +2656,11 @@ static void jockey3_disconnect(struct usb_interface *intf)
 	if (chip && !test_and_set_bit(JOCKEY3_FLAG_DISCONNECTED, &chip->flags)) {
 		other = intf == chip->intf0 ? chip->intf1 : chip->intf0;
 
-		clear_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
 		/*
-		 * Release anyone blocked waiting for a reset: the reset work
-		 * cancelled below may never get to run, and then this is the only
-		 * wakeup they get.
-		 */
-		complete_all(&chip->reset_done);
-
-		/*
-		 * Sync here, unlike in jockey3_stop_urbs(): no mutex is held on
-		 * this path, and a tick that is mid-flight must be finished with
-		 * the chip before the card is torn down. DISCONNECTED is already
-		 * set above, so a tick that started just before this will not
-		 * requeue itself.
-		 */
-		cancel_delayed_work_sync(&chip->watchdog_work);
-
-		/*
-		 * Under rate_mutex, like every other stop/start of the rings. A
-		 * restart already past its DISCONNECTED test would otherwise
-		 * clear the stop fences after this and submit URBs we have just
-		 * killed. Every holder of the mutex either runs under the device
-		 * lock held here, and so cannot be running now, or keeps it only
-		 * for a URB stop/start, so this waits milliseconds at most.
+		 * Under rate_mutex, like every other stop and start of the
+		 * rings once the card is registered. A PCM open is all that can
+		 * hold it here: a rate change runs under the device lock this
+		 * unbind holds.
 		 */
 		scoped_guard(mutex, &chip->rate_mutex)
 			jockey3_stop_urbs(chip);
@@ -4394,16 +2680,6 @@ static void jockey3_disconnect(struct usb_interface *intf)
 		usb_driver_release_interface(&jockey3_driver, other);
 
 		/*
-		 * Only now that interface 0 is unbinding or unbound, whichever
-		 * interface this is. The reset work, if queued, is either past
-		 * usb_lock_device_for_reset(), and then this disconnect cannot be
-		 * running, or it is in there and gives up with -EINTR. Cancelled
-		 * before the release, it would instead spin for the lock this
-		 * unbind holds until it gives up with -EBUSY a second later.
-		 */
-		cancel_work_sync(&chip->reset_work);
-
-		/*
 		 * snd_card_free_when_closed() disconnects the card now and frees
 		 * it once userspace has closed it -- it never blocks, which is
 		 * the whole point of not using a managed card (see the comment in
@@ -4419,69 +2695,19 @@ static void jockey3_disconnect(struct usb_interface *intf)
 }
 
 /*
- * rate_mutex is taken and released within each of pre_reset()/post_reset()
- * rather than being held across the reset. The USB core calls post_reset()
- * only for an interface that is still bound and not marked for rebinding, so
- * a lock handed off from pre_reset() could be leaked permanently and every
- * later PCM ioctl would block on it forever.
- *
- * The window between the two callbacks is not left unguarded: the device is
- * physically in reset, so every EP0 transfer fails and is error-checked, and
- * JOCKEY3_FLAG_RESETTING gates the ALSA entry points.
- */
-static int jockey3_pre_reset(struct usb_interface *intf)
-{
-	struct jockey3_chip *chip = usb_get_intfdata(intf);
-
-	if (chip && intf == chip->intf0) {
-		/*
-		 * A reset started outside this driver -- usbfs USBDEVFS_RESET,
-		 * say -- does not pass through jockey3_queue_reset(), so
-		 * chip->reset_done still carries the complete_all() from the
-		 * previous reset and jockey3_wait_for_reset_completion() would
-		 * return immediately, letting an ALSA ioctl talk to a device
-		 * that is mid-reset. Re-arm it for that path. Testing the flag
-		 * unlocked is safe because the USB core serializes resets per
-		 * device, and re-arming before setting the flag leaves no
-		 * window in which a waiter sees "resetting" but a stale
-		 * completion.
-		 */
-		if (!jockey3_is_resetting(chip))
-			reinit_completion(&chip->reset_done);
-		set_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
-
-		/*
-		 * The stall ladder reports its own xrun before it queues a
-		 * reset, but one started from outside does not pass through it,
-		 * and running streams would ride out the gap untold. After the
-		 * flag, so a stream that prepares again on the xrun waits for
-		 * the reset to finish; a second report for a reset we queued
-		 * finds no running stream and does nothing.
-		 */
-		jockey3_report_xrun(&chip->playback);
-		jockey3_report_xrun(&chip->capture);
-
-		scoped_guard(mutex, &chip->rate_mutex)
-			jockey3_stop_urbs(chip);
-	}
-	return 0;
-}
-
-/*
- * Bring the device back up after a reset or a resume: the initialization
+ * Bring the device back up after a suspend or a reset: the initialization
  * handshake if @init, then the rate, then the URBs. Caller holds rate_mutex.
  *
  * Stops at the first EP0 step that fails, since on a device that does not
  * answer each one waits out a full control timeout. The URBs are started
- * regardless: that also arms the watchdog, which is what notices a device
- * that stayed silent and escalates. A device that did not come back at all
- * is NOTATTACHED and on its way to jockey3_disconnect(), so it gets nothing.
+ * regardless: that also schedules jockey3_stall_work(), which reports a
+ * device that stayed silent. A device that did not come back at all is
+ * NOTATTACHED and on its way to jockey3_disconnect(), so it gets nothing.
  *
  * Return: the first error, or 0.
  */
-static int jockey3_bring_up(struct jockey3_chip *chip, bool init, const char *context)
+static int jockey3_bring_up(struct jockey3_chip *chip, bool init)
 {
-	u32 hw_rate = 0;
 	int ret = 0;
 	int err;
 
@@ -4490,110 +2716,36 @@ static int jockey3_bring_up(struct jockey3_chip *chip, bool init, const char *co
 	if (chip->dev->state == USB_STATE_NOTATTACHED)
 		return -ENODEV;
 
-	if (init) {
+	if (init)
 		ret = jockey3_initialize_ploytec(chip, NULL);
 
-		/*
-		 * The rate is applied again unconditionally below, as the vendor
-		 * sequence does. This read is a diagnostic only.
-		 */
-		if (!ret && ploytec_get_rate(chip->intf0, chip->xfer_buf,
-					     PLOYTEC_RATE_IDX_DEVICE, &hw_rate) == 0 &&
-		    hw_rate != chip->current_rate)
-			dev_dbg(&chip->intf0->dev, "Rate after %s: HW %u, expected %u\n",
-				context, hw_rate, chip->current_rate);
-	}
-
+	/* Unconditionally, as the vendor sequence does */
 	if (!ret)
 		ret = jockey3_set_rate(chip, chip->current_rate, true);
 
-	err = jockey3_start_urbs(chip, false);
-	jockey3_start_urbs_failed(chip, err, context);
+	err = jockey3_start_urbs(chip);
 	return ret ?: err;
-}
-
-static int jockey3_post_reset(struct usb_interface *intf)
-{
-	struct jockey3_chip *chip = usb_get_intfdata(intf);
-	int ret;
-
-	if (chip && intf == chip->intf0) {
-		/*
-		 * The USB core calls this whatever the reset returned, and a
-		 * reset that re-enumerated fine can still leave a device whose
-		 * firmware does not answer. Record that for the ladder, which
-		 * would otherwise take the reset for a success.
-		 */
-		scoped_guard(mutex, &chip->rate_mutex)
-			ret = jockey3_bring_up(chip, true, "a device reset");
-		chip->reset_rc = ret;
-
-		/*
-		 * A reset this driver queued is finished by jockey3_reset_work(),
-		 * which also records its outcome. Finishing it here as well would
-		 * let a new ladder queue its reset in between and be released by
-		 * that work's tail before its own reset has run.
-		 */
-		if (current_work() != &chip->reset_work) {
-			jockey3_recovery_rearm(chip);
-			clear_bit(JOCKEY3_FLAG_RESETTING, &chip->flags);
-			complete_all(&chip->reset_done);
-		}
-	}
-
-	/* Never non-zero: that would have the USB core rebind the interface */
-	return 0;
 }
 
 static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
 {
 	struct jockey3_chip *chip = usb_get_intfdata(intf);
-	bool waited;
 
 	if (chip && intf == chip->intf0) {
 		dev_dbg(&intf->dev, "USB suspend, stopping URBs\n");
 
 		/*
-		 * Before rate_mutex below: a tick blocked on that mutex resumes
-		 * the moment this drops it, and the flag is what stops it
-		 * restarting the ring. See jockey3_recover_urb_stream().
-		 */
-		set_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
-
-		/*
 		 * Holds every PCM ioctl from here on in the ALSA core's
 		 * snd_power_wait() until jockey3_restore_device() sets D0, so
-		 * none of them reaches the hardware, or a recovery ladder, while
-		 * it is down. This driver does no autosuspend, so every suspend
-		 * here is a system one.
+		 * none of them reaches the hardware while it is down. This
+		 * driver does no autosuspend, so every suspend here is a system
+		 * one.
 		 */
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D3hot);
 
-		/*
-		 * Finish a ladder in flight before the device goes down. The
-		 * flag cuts its start grace short, and a reset it is already
-		 * waiting for cannot get the device lock the PM core holds
-		 * here, so it ends within the one-second reset wait. Left
-		 * alone it could reach its reset step after resume has cleared
-		 * the flag again and reset the device while it resumes. The
-		 * sync cancel waits for a running tick, the ladder it may be
-		 * running included, and keeps it from requeueing itself; the
-		 * wait covers a ladder run from a PCM ioctl. Both before
-		 * rate_mutex, which must not be held across either. A timeout
-		 * is logged, and suspend goes ahead regardless.
-		 */
-		cancel_delayed_work_sync(&chip->watchdog_work);
-		jockey3_wait_for_recovery(chip, &waited);
-
 		/* Notify ALSA core to transition state and unblock userspace */
-		if (chip->pcm)
-			snd_pcm_suspend_all(chip->pcm);
+		snd_pcm_suspend_all(chip->pcm);
 
-		/*
-		 * Stop the physical URBs under rate_mutex, matching
-		 * jockey3_restore_device() on the resume side -- otherwise a
-		 * suspend could land in the middle of a rate change.
-		 */
 		scoped_guard(mutex, &chip->rate_mutex)
 			jockey3_stop_urbs(chip);
 	}
@@ -4604,31 +2756,19 @@ static int jockey3_restore_device(struct jockey3_chip *chip, bool reset)
 {
 	int ret;
 
-	scoped_guard(mutex, &chip->rate_mutex) {
-		/*
-		 * Cleared under the mutex, before the restart below that
-		 * jockey3_recover_urb_stream() defers to. A tick cannot slip in
-		 * between: it needs this same mutex to restart anything.
-		 */
-		clear_bit(JOCKEY3_FLAG_SUSPENDED, &chip->flags);
-		jockey3_recovery_rearm(chip);
-
-		/*
-		 * The same bring-up as after a reset, URBs started even when a
-		 * step fails. The USB core only logs a failed resume and keeps
-		 * the driver bound, so leaving them stopped would leave nothing
-		 * to recover the device; started, a ring that stays silent is
-		 * what the watchdog escalates to a reset. The first error is
-		 * still reported up.
-		 */
-		ret = jockey3_bring_up(chip, reset, "resume");
-	}
+	/*
+	 * The URBs are started even when a step fails. The USB core only logs
+	 * a failed resume and keeps the driver bound, and a ring that then
+	 * stays silent is what jockey3_stall_work() reports. The first error
+	 * is still returned.
+	 */
+	scoped_guard(mutex, &chip->rate_mutex)
+		ret = jockey3_bring_up(chip, reset);
 
 	/*
 	 * Releases the PCM ioctls jockey3_suspend() held, once the ring is
-	 * back. Whatever the bring-up returned, for the same reason the URBs
-	 * are started regardless: left in D3hot, every PCM ioctl on the card
-	 * would block until it is unplugged.
+	 * back. Whatever the bring-up returned: left in D3hot, every PCM ioctl
+	 * on the card would block until it is unplugged.
 	 */
 	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 	return ret;
@@ -4653,6 +2793,50 @@ static int jockey3_reset_resume(struct usb_interface *intf)
 		dev_dbg(&intf->dev, "USB reset resume, restoring device\n");
 		return jockey3_restore_device(chip, true);
 	}
+	return 0;
+}
+
+/*
+ * A reset of the device, which this driver never starts itself: usbfs
+ * USBDEVFS_RESET, say, or another driver on the same device. With these two
+ * callbacks the USB core keeps the driver bound across it; without them it
+ * would unbind and probe again, and the card would go away under its users.
+ *
+ * rate_mutex is taken and released within each callback rather than held
+ * across the reset. The USB core calls post_reset() only for an interface
+ * that is still bound, so a lock handed over from pre_reset() could be left
+ * held for good. In between, the resetting thread holds the USB device lock,
+ * which keeps jockey3_pcm_hw_params() off the hardware.
+ */
+static int jockey3_pre_reset(struct usb_interface *intf)
+{
+	struct jockey3_chip *chip = usb_get_intfdata(intf);
+
+	if (chip && intf == chip->intf0) {
+		/* Running streams lose their place; tell them before the gap */
+		jockey3_report_xrun(&chip->playback);
+		jockey3_report_xrun(&chip->capture);
+
+		scoped_guard(mutex, &chip->rate_mutex)
+			jockey3_stop_urbs(chip);
+	}
+	return 0;
+}
+
+static int jockey3_post_reset(struct usb_interface *intf)
+{
+	struct jockey3_chip *chip = usb_get_intfdata(intf);
+	int ret;
+
+	if (chip && intf == chip->intf0) {
+		scoped_guard(mutex, &chip->rate_mutex)
+			ret = jockey3_bring_up(chip, true);
+		if (ret && !jockey3_err_device_gone(ret))
+			dev_err(&intf->dev, "Could not bring the device up after a reset: %d\n",
+				ret);
+	}
+
+	/* Never non-zero: that would have the USB core rebind the interface */
 	return 0;
 }
 

@@ -94,111 +94,44 @@ truncates messages, and/or the control surface becomes unresponsive.
 The device does not accept MIDI Running Status, so the driver expands the
 outgoing stream to give every message an explicit status byte.
 
-Stream liveness and recovery
-============================
+Sample rate
+===========
 
 Changing the sample rate requires stopping the URBs, reprogramming the device
-over the control endpoint, and restarting them. During testing and
-validation, cases have been observed where one of the USB streams failed to
-start or stalled afterwards -- the control transfers reported success, but
-the endpoint delivered no data, which surfaces to applications as ``EIO`` on
-the affected direction. The driver guards against this:
+over the control endpoint, and restarting them. The device has one rate for
+both directions: while one direction has a rate set, the other can only be
+opened at that rate.
 
-* After every rate change, and whenever a stream is prepared, each direction
-  is checked for liveness by watching for URB completion activity.
+Stall detection
+===============
 
-* A stalled direction is first recovered with a lightweight URB stop/restart.
-  If that does not bring it back, recovery escalates to a full USB device
-  reset, subject to a bounded retry budget: a chip-wide limit on how many
-  resets may be attempted within a rolling time window, so a persistently
-  misbehaving device is reported instead of being reset in a tight loop.
+The URBs run for as long as the device is bound, not only while a PCM stream
+is open, because MIDI output is carried in every playback packet. There is
+therefore no state in which a direction legitimately completes no URBs.
 
-* Playback also carries MIDI output, so a playback stall is always recovered
-  immediately through this path.
+Every other error path in the driver hangs off a URB completion, so a device
+that simply stops completing them would go unnoticed. A playback stream in
+that state does not even report an underrun, since the hardware pointer stops
+advancing. During testing and validation such stalls have been observed,
+rarely: the control transfers reported success, but an endpoint delivered no
+data.
 
-* A capture stall is recovered immediately the same way only if a capture
-  stream is currently open. Otherwise it is left alone at that moment, to
-  avoid an audible reset glitch on working playback audio for the sake of a
-  direction nobody is using; the same liveness check and recovery catch it
-  the next time a capture stream is opened instead.
+A periodic work item checks once a second that each direction has completed
+at least one URB with data. When one has not:
 
-A stall that triggers immediate recovery is logged with ``dev_warn()``; a
-stall on an idle, unused capture endpoint whose recovery is deferred is
-logged at ``dev_dbg()`` instead, since it is an expected, tolerated state
-rather than something acted on right away. Recovery outcomes -- a successful
-URB restart, an escalated reset, an exhausted retry budget, a reset that could
-not be performed, or a stream still dead after a reset -- are always logged
-with ``dev_warn()`` or ``dev_err()``, so real-world frequency and severity can
-be tracked via ``dmesg``.
+* a single ``dev_err()`` reports the stalled direction;
+* a running stream on it gets an xrun;
+* preparing a stream on it fails with ``EIO`` for as long as the stall lasts.
 
-URB liveness watchdog
-=====================
-
-The checks above run at specific moments: after a rate change, and when a stream
-is prepared. A device that stops completing URBs at any other time is invisible
-to them, and to every other error path in the driver, because all of those hang
-off a URB completion. When completions stop, nothing runs and nothing is logged.
-A playback stream in that state does not even report an underrun, since the
-hardware pointer never advances far enough to overtake the application.
-
-A periodic work item therefore checks both directions for liveness for as long
-as the device is bound. It runs over the device's whole lifetime rather than
-only while a PCM stream is open, because the URBs do too: MIDI output is carried
-in every playback packet, so there is no idle state in which a total absence of
-completions is legitimate.
-
-The watchdog acts as well as reports. A stall enters the same recovery ladder
-described above -- a lightweight URB stop/start, escalating to a full device
-reset if that does not take. This is the only place recovery can
-begin without a PCM ioctl re-entering the driver first, which matters because a
-long-running, uninterrupted stream never re-enters otherwise. Escalation to a
-reset is drawn from a chip-wide bounded budget, so a device that keeps stalling
-is not reset in a tight loop, and only one recovery ladder runs at a time.
-
-Logging is edge-triggered: one line when a direction stops completing URBs, and
-one when it starts again or a restart ends the stall. The message carries the
-measured age of the stall rather than a fixed threshold, since the threshold
-alone would only bound it to the width of one poll interval.
-
-A device that stays down is retried with backoff: the first attempt runs at
-once, and each further one waits twice as long as the one before, up to 30
-seconds. Such a device logs a few lines per attempt rather than a continuous
-stream. The backoff starts afresh when the device is bound again, and once the
-stream has run steadily for as long as the next wait would be; a stream that
-comes back only briefly between stalls keeps backing off. Opening or
-re-preparing a PCM stream still attempts recovery at once.
-
-A reset is the strongest remedy the driver has; it cannot power-cycle the
-device. After three resets in a row that did not bring the device back to
-steady streaming, recovery stops and a single ``dev_err()`` says so. Such a
-device needs to be replugged or power-cycled. Recovery is offered again when a
-PCM or MIDI device is opened, on resume, after a reset started from outside the
-driver, or if the device starts streaming steadily by itself. Re-preparing a
-stream does not re-arm it, since a client retrying a dead stream does that on
-every error.
-
-An idle, unused capture endpoint stalling is the one case the driver
-deliberately tolerates without treating it as a fault: recovery for it is
-deferred to the next capture open, as described above, so it can persist
-indefinitely with nothing wrong. Every other persistent stall means recovery
-did not succeed, and the ``dev_err()`` logged for an exhausted retry budget,
-a stream still dead after a reset or recovery that has stopped, or the
-``dev_warn()`` for a reset that could not be performed, should already explain
-why.
+The driver reports the stall and does not try to recover from it. Changing the
+sample rate, a suspend and resume cycle, or replugging the device restarts the
+streams; a device that stays stalled after that needs a power cycle. A
+``dev_info()`` line is logged if the direction starts completing URBs again.
 
 Module parameters
 =================
 
-The driver takes the standard ALSA ``index``, ``id`` and ``enable`` parameters,
-and one of its own:
-
-``start_grace_ms``
-    How long, in milliseconds, a PCM direction is given to reach steady
-    streaming after its URB ring is (re)started before it is treated as
-    stalled. Default 200, clamped to 50..5000; writable at runtime. Raising it
-    only delays recovery from a real stall, while setting it too low can turn a
-    restart that is merely slow into a needless device reset, so it should
-    normally be left alone.
+The driver takes the standard ALSA ``index``, ``id`` and ``enable`` parameters.
 
 Kconfig
 =======
