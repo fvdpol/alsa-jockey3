@@ -205,5 +205,31 @@ makes the completion handlers ignore or drop completions, so it proves the
 detection code path but not how the device and host controller behave in a
 real stall, which cannot be provoked on demand.
 
-Not yet run: the debug kernel (KASAN, lockdep), a usbfs reset, the manual
-cases.
+### Debug kernel
+
+`functional` on `7.3.0-rc7-alsa-debug+ #5` (KASAN, lockdep, kmemleak), tip
+module `ee3bc9b6`, run `x86_64-debug/20261113T225619Z-functional`: 17 pass,
+4 pass with xruns, 4 fail, 4 pending, 6 skip. No KASAN, lockdep or
+sleep-in-atomic report.
+
+- **A real capture stall, the first one seen on core.** During `JT-PCM-010`,
+  with playback at one packet per URB and hundreds of underruns, the capture
+  ring stopped: one `Capture stream stalled` line at 1383.13 s and no
+  "completing URBs again" line after it. Capture stayed dead for about four
+  minutes, so every capture step of `JT-PCM-010` failed in `hw_params` with
+  `-EIO`. That is the designed behavior, and it is why the case failed. The
+  rate change at the start of the next cases restarted the rings and capture
+  worked again. The full driver showed capture stalls of 2 to 16 s in the same
+  case on this kernel (run `20261021T233958Z-functional`) and restarted its
+  way out of them, so the trigger is not new; what is new is that nothing
+  recovers it.
+- `JT-RATE-001` failed on the capture clock at 88200 Hz (82452 Hz measured).
+  The full driver failed the same way on this kernel (82550 Hz, same October
+  run), so this is not from the core change.
+- `JT-MIDI-001` and `JT-MIDI-002` failed for lack of an operator answer.
+- kmemleak reported 133 suspected leaks. The October runs with the full driver
+  reported 134 on the same kernel, so the count does not follow the driver or
+  the number of probes. The dump has not been read.
+
+Not yet run: the injection module on the debug kernel, a usbfs reset, the
+manual cases.
