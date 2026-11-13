@@ -1217,27 +1217,31 @@ static void jockey3_midi_in_callback(struct urb *urb)
  * A direction is stalled when a whole tick has passed without one URB
  * completing with data. A URB that failed, or a capture URB too short to hold
  * a packet, does not count: a device that fails every transfer still completes
- * URBs. A direction that gave up after JOCKEY3_MAX_URB_ERRORS is therefore
- * reported here as well, once its ring has drained.
+ * URBs.
  *
  * The stall is logged once and a running substream gets an xrun.
  * jockey3_pcm_prepare() then fails for as long as the stall lasts, because
  * nothing in the driver brings the device back and a stream must not be
  * started into it.
+ *
+ * A direction that gave up after JOCKEY3_MAX_URB_ERRORS is marked stalled as
+ * well, but jockey3_urb_error_give_up() has logged and reported that already.
+ * It is also what an unplug looks like until the hub notices it.
  */
 static void jockey3_stall_check(struct jockey3_chip *chip,
 				struct jockey3_pcm_urb_stream *urb_stream, const char *type)
 {
-	bool stalled, was_stalled;
+	bool stalled, was_stalled, gave_up;
 
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
+		gave_up = urb_stream->consec_errors >= JOCKEY3_MAX_URB_ERRORS;
 		was_stalled = urb_stream->stalled;
 		stalled = urb_stream->completions == urb_stream->completions_seen;
 		urb_stream->completions_seen = urb_stream->completions;
 		urb_stream->stalled = stalled;
 	}
 
-	if (stalled == was_stalled)
+	if (stalled == was_stalled || (stalled && gave_up))
 		return;
 
 	if (!stalled) {
