@@ -1,0 +1,188 @@
+# The core series: the driver without stall recovery
+
+Started 2026-11-12. This document records why the driver was split, what the
+core line contains, and how to work on it. `docs/patch_series.md` still
+describes the series mechanics; only the differences are listed here.
+
+## Why
+
+v5 went out as 13 patches and 8055 lines. Two reviews by Sashiko followed: the
+public one on v5 (28 findings) and a local one on v6 (12 findings).
+
+| Patch | Public v5 | Local v6 |
+|---|---|---|
+| Recover a stalled stream | 9 | 6 |
+| Watchdog for mid-stream stalls | 5 | 1 |
+| Power management | 3 | 5 |
+| Rate switching, MIDI | 6 | 0 |
+| Everything else | 5 | 0 |
+
+- 29 of the 40 findings are in the recovery ladder, the watchdog, or the way
+  suspend has to work around them.
+- Fixing the v5 findings added state (a reset work item, a backoff, a cap on
+  futile resets, a wait helper). The next review found 12 new items in that
+  added code.
+- None of the findings is on the normal streaming path.
+- The rate-change stall that recovery was first written for has since been
+  root-caused and fixed (`5505b28`: 0 resets over 20,000 rate changes on
+  x86_64, 4,000 on arm64). Recovery is no longer needed for rate switching.
+
+Decision (Frank, 2026-11-12): land the driver first, with correctness and
+robustness as the priority. Recovery is a reliability improvement for erratic
+hardware and comes back later as a follow-up series.
+
+## What changed
+
+| | Full driver (`main`) | Core (`core`) |
+|---|---|---|
+| `jockey3.c`, lines | 4726 | 2914 |
+| `jockey3.c`, code lines | 2153 | about 1480 |
+| Series, lines added | 8055 | 6176 |
+| Patches | 13 | 13 |
+
+Removed:
+
+- the recovery ladder (URB restart, then USB reset) and its three callers:
+  `.prepare`, `.hw_params` after a rate change, and the watchdog;
+- the reset work item, `reset_done`, `reset_rc`;
+- the reset budget, the futile-reset cap, the watchdog backoff;
+- the liveness timestamps and every `ktime_get_mono_fast_ns()` call;
+- `start_grace_ms`, so the driver has no module parameter of its own;
+- the `RESETTING` and `SUSPENDED` flags; `DISCONNECTED` is the only one left;
+- `jockey3_start_urbs_failed()`; `jockey3_start_urbs()` logs its own failures.
+
+Kept, in a smaller form:
+
+- **Stall detection.** See the next section.
+- **`pre_reset`/`post_reset`.** Reduced to "report an xrun, stop the URBs" and
+  "bring the device up". They exist so a reset started from outside (usbfs)
+  keeps the card instead of rebinding the driver. The driver never resets the
+  device itself.
+- **Suspend and resume.** D3hot/D0 around stop and bring-up. All the code that
+  kept a ladder away from a suspended device is gone with the ladder.
+- **`rate_mutex`.** It now arrives with rate switching, where its name fits.
+  The rule is: every stop and start of the rings after probe runs under it.
+  That also puts the probe error path under it, which was local finding PVF4.
+
+One unrelated change rode along because the line was being rewritten anyway:
+"Cannot change rate ... while the other stream holds" is `dev_dbg()` now. Any
+PCM client could repeat it as a `dev_err()`.
+
+## Stall detection
+
+`jockey3_stall_work()` runs once a second for as long as the URBs are meant to
+flow.
+
+- Each completion handler counts the URBs that completed with data, under the
+  stream lock it already takes.
+- A tick that finds the count unchanged marks the direction stalled.
+- On the first such tick the driver logs one `dev_err()` and reports an xrun
+  on a running stream.
+- `.prepare` returns `-EIO` while the direction is stalled.
+- A tick that finds completions again clears the mark and logs one
+  `dev_info()`. `jockey3_start_urbs()` clears it too.
+- A direction that already gave up after 8 consecutive URB errors is marked
+  stalled without a second log line. That is also what an unplug looks like
+  until the hub notices.
+
+The work takes only the stream spinlocks and the ALSA stream lock, never
+`rate_mutex`. So `jockey3_stop_urbs()` cancels it synchronously, even with the
+mutex held, and the work never sees a ring that was stopped on purpose. That
+removes the non-sync cancel and the re-check rules the watchdog needed.
+
+Detection takes one to two seconds. The old watchdog used 20 ms because it had
+to recover before the ALSA core timed out; a check that only reports has no
+such deadline.
+
+## What the core driver does not do
+
+| Situation | Full driver | Core |
+|---|---|---|
+| Device wedged, all endpoints dead (issue #26) | reset, usually recovers | logs the stall; replug |
+| Stream stalls mid-performance | restart or reset within about 0.5 s | xrun, then `-EIO`; replug or change rate |
+| A stream does not start after a rate change | ladder | reported within 2 s |
+| Reset from usbfs | card kept | card kept |
+| Suspend and resume | streams restart | streams restart |
+
+What restarts a stalled ring in core: a rate change, a suspend and resume
+cycle, a reset from usbfs, or a replug. Each goes through the full
+initialization sequence.
+
+## Branches
+
+| Branch | Repository | What it is |
+|---|---|---|
+| `main` | this one | the full driver, with recovery. Base of the future follow-up series |
+| `series/v6` | this one | the full driver as 13 patches. Frozen unless the core plan is dropped |
+| `core` | this one | `main` plus the commits that slim the driver. Development happens here |
+| `series/v6-core` | this one | the core driver as 13 patches, on the same setup commit `475e468` |
+| `jockey3-v6-core` | `~/sound` | the export of `series/v6-core` on `origin/for-next` |
+
+Patches 1 to 7 of `series/v6-core` are the same commits as in `series/v6`.
+
+| # | Patch | Compared with v6 |
+|---|---|---|
+| 1-7 | probe, streams, playback, capture, KUnit, codec, coalescing | unchanged |
+| 8 | Report a stalled stream | new; replaces "Recover a stalled stream" and the watchdog |
+| 9 | Add sample rate switching | no check or recovery after the change; adds `rate_mutex` |
+| 10 | Add MIDI support | two recovery re-arm calls dropped |
+| 11 | Add power management | stop, bring-up, D3hot/D0 only |
+| 12 | Keep the card across a device reset | new; the reduced `pre_reset`/`post_reset` |
+| 13 | Add driver documentation | "Stall detection" replaces the recovery and watchdog sections |
+
+## Working on it
+
+The rules of `docs/patch_series.md` apply with `core` in the place of `main`:
+
+```sh
+# fix on core, one commit, then fold into the patch that introduces the code
+python3 tests/build/series/fold-patch.py <core-commit> <k> --branch series/v6-core --dry-run
+python3 tests/build/series/fold-patch.py <core-commit> <k> --branch series/v6-core
+bash tests/build/export-series.sh --branch jockey3-v6-core --expect-repo core 475e468..series/v6-core
+bash tests/build/gate-series.sh origin/for-next..jockey3-v6-core
+SERIES=origin/for-next..jockey3-v6-core bash tests/build/build_module_series.sh <target> --patch 13 --manifest
+```
+
+- A fix to code both lines share goes on `main` and on `core`. Cherry-pick it;
+  do not merge the branches.
+- `tests/hw/lib/rules.yaml` on `core` fails a run on the new stall line and
+  counts the "completing URBs again" line. The rules for the recovery messages
+  are still there and simply never match.
+
+## Open points
+
+1. **Hardware.** Nothing on this line has run on the device yet. See below.
+2. **Cases that expect recovery.** Some catalog entries list "URB has stalled"
+   under `expect_dmesg`, and the power-cut cases (JT-RATE-004, the hotplug
+   power cycle) will now hit the new stall line, which is a `driver_fail`.
+   They need a per-case expectation once the first run shows what they log.
+3. **"deferring recovery".** The give-up message from patch 2 still ends in
+   those words. It is wrong for core, but a rule in `rules.yaml` matches it,
+   so it was left for a decision.
+4. **`pre_reset`/`post_reset` or nothing.** Dropping both would save another
+   50 lines; the USB core would then rebind the driver on a reset. Kept for
+   now because the card surviving a reset is behavior users of v5 testing
+   builds already have.
+5. **The follow-up series.** Not designed yet. The review list
+   (`hardening-review-1112.md` in the workspace, item B2) suggests that only
+   one work item should run ladders, with the ioctls waiting on it. The stall
+   check in core is the natural place for it to attach.
+6. **The rest of the review list.** `xfer_buf`, the comment volume,
+   `MODULE_SOFTDEP`, `runtime->delay` and the PM warning are untouched.
+
+## Hardware test plan
+
+What changed is confined to stall handling, rate change, suspend and reset, so
+those are the cases that matter. In order:
+
+1. Load the tip module and run `smoke`. Probe, streaming and unload must be
+   unchanged.
+2. `functional`, watching the rate-change cases: with no check after the
+   change, any stream that fails to start now shows as a stall line within two
+   seconds instead of a silent recovery.
+3. `JT-PM-001`: suspend and resume with streams open.
+4. A usbfs reset with a stream running: the card must stay, the stream gets an
+   xrun and plays again after re-prepare.
+5. Unplug with a stream open: no stall line expected, only the give-up line.
+6. Provoke a stall if the rig allows it (power cut): one `dev_err()`, an xrun,
+   then `-EIO` from prepare.

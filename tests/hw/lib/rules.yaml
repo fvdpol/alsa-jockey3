@@ -14,6 +14,11 @@ version: 1
 # Messages from our driver that are normal anywhere. Counted and reported as
 # metrics, never failures.
 benign:
+  - pattern: '(?:Playback|Capture) stream is completing URBs again'
+    metric: urb_stall_resumed
+    why: >
+      Core line only. The end of a stall that cleared by itself; the onset line
+      that precedes it is what fails the run.
   - pattern: 'Playback URB has stalled\.'
     metric: stalls_playback
     why: >
@@ -304,6 +309,13 @@ benign:
 
 # Messages from our driver that are never acceptable, whatever the case.
 driver_fail:
+  - pattern: '(?:Playback|Capture) stream stalled: no URB completed for at least \d+ ms'
+    why: >
+      Core line only (branch `core`, docs/core_series.md). The driver there
+      detects a stall and does nothing about it, so a stall is a failure of the
+      run rather than something to count: no recovery follows that could turn
+      it into a pass. A case that cuts power on purpose will hit this and
+      needs its own expectation.
   - pattern: 'not ok \d+ .*ploytec'
     why: >
       A codec KUnit case failed on the target. The codec is the one part of
