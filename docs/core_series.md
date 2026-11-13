@@ -151,11 +151,14 @@ SERIES=origin/for-next..jockey3-v6-core bash tests/build/build_module_series.sh 
 
 ## Open points
 
-1. **Hardware.** Nothing on this line has run on the device yet. See below.
+1. **Hardware.** Done on the prod and debug kernels, see "Hardware results".
+   Still to run: the injection module on the debug kernel, a usbfs reset with
+   a stream running, the manual cases.
 2. **Cases that expect recovery.** Some catalog entries list "URB has stalled"
    under `expect_dmesg`, and the power-cut cases (JT-RATE-004, the hotplug
    power cycle) will now hit the new stall line, which is a `driver_fail`.
-   They need a per-case expectation once the first run shows what they log.
+   The first runs showed that a power cut is a plain disconnect and logs no
+   stall line, so only the "URB has stalled" expectations remain.
 3. **"deferring recovery".** The give-up message from patch 2 still ends in
    those words. It is wrong for core, but a rule in `rules.yaml` matches it,
    so it was left for a decision.
@@ -169,6 +172,28 @@ SERIES=origin/for-next..jockey3-v6-core bash tests/build/build_module_series.sh 
    check in core is the natural place for it to attach.
 6. **The rest of the review list.** `xfer_buf`, the comment volume,
    `MODULE_SOFTDEP`, `runtime->delay` and the PM warning are untouched.
+
+## Decision: a stall is reported, not repaired (2026-11-13)
+
+The debug-kernel run produced a real capture stall that lasted until the next
+rate change (see "Hardware results"). Frank decided to keep this for the first
+submission and not add even a small restart on prepare. A stalled stream stays
+dead until a rate change, a suspend and resume cycle or a replug.
+
+For the cover letter, addressed to Takashi and anyone who saw v1 to v5:
+
+- The stall recovery of the earlier versions (watchdog, restart and reset
+  ladder) is gone on purpose, to make the driver basic and reviewable. Most of
+  the review findings on v5 were in that code.
+- What remains is detection: a stall is reported once, the stream gets an
+  xrun, and prepare fails with `-EIO`.
+- The limitation is stated plainly, with the one stall seen in testing (debug
+  kernel, KASAN, playback at one packet per URB) as the example.
+- A recovery mechanism is intended as a follow-up series once this one is in.
+
+The rst already says that the driver does not recover and what restarts the
+streams. It makes no promise about a follow-up, which belongs in the cover
+letter only.
 
 ## Hardware test plan
 
