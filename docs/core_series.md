@@ -184,5 +184,26 @@ those are the cases that matter. In order:
 4. A usbfs reset with a stream running: the card must stay, the stream gets an
    xrun and plays again after re-prepare.
 5. Unplug with a stream open: no stall line expected, only the give-up line.
-6. Provoke a stall if the rig allows it (power cut): one `dev_err()`, an xrun,
+6. Provoke a stall with the injection module (see below; a power cut is a
+   disconnect, not a stall): one `dev_err()`, an xrun,
    then `-EIO` from prepare.
+
+## Hardware results
+
+All on the rig `alsa-test`, kernel `7.3.0-rc7-alsa-prod+ #11` (x86_64, prod
+config), 2026-11-13.
+
+| What | Module (build-id) | Result |
+|---|---|---|
+| `functional` profile | tip, `a87e6c1c` | 25 pass, 5 pending (manual cases), 5 skip. No stall line, nothing unclassified. Run `20261113T013112Z-functional`. |
+| `JT-RATE-004` with a mains cut in cycle 3 | tip, `a87e6c1c` | The case failed only because the card did not reappear within 8 s. A mains cut is a USB disconnect, so it does not exercise stall detection. Run `20261113T022425Z-functional`. |
+| Stall detection, playback and capture | injection, `54650a13` | Behaved as designed: stall line, xrun, `-EIO` from prepare, and the "completing URBs again" line when the stall ends. |
+
+The injection module is `core` plus one commit on `test/core-stall-injection`
+that adds an `inject_stall` module parameter. It is never part of a series. It
+makes the completion handlers ignore or drop completions, so it proves the
+detection code path but not how the device and host controller behave in a
+real stall, which cannot be provoked on demand.
+
+Not yet run: the debug kernel (KASAN, lockdep), a usbfs reset, the manual
+cases.
