@@ -23,7 +23,6 @@
  * ploytec_midi_running_status_expand() - Expand MIDI 1.0 Running Status
  * @state: expander state, zero-initialized by the caller before first use
  * @b: the next raw MIDI byte from the source stream, in stream order
- * @dev: struct device for diagnostic logging (currently unused)
  *
  * MIDI 1.0 allows the status byte of a Channel Voice Message to be omitted
  * when it repeats the previous message's status ("Running Status"). Some
@@ -40,8 +39,7 @@
  *
  * Return: the next byte to send to the receiver.
  */
-u8 ploytec_midi_running_status_expand(struct ploytec_midi_running_status *state,
-				      u8 b, struct device *dev)
+u8 ploytec_midi_running_status_expand(struct ploytec_midi_running_status *state, u8 b)
 {
 	u8 byte;
 

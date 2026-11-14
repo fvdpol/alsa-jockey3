@@ -10,8 +10,6 @@
 
 #include <linux/types.h>
 
-struct device;
-
 /**
  * struct ploytec_midi_running_status - MIDI 1.0 Running Status expander state
  * @expected_data: number of data bytes expected for the current @running_status message
@@ -30,7 +28,6 @@ struct ploytec_midi_running_status {
 	bool has_queued_byte;
 };
 
-u8 ploytec_midi_running_status_expand(struct ploytec_midi_running_status *state,
-				      u8 b, struct device *dev);
+u8 ploytec_midi_running_status_expand(struct ploytec_midi_running_status *state, u8 b);
 
 #endif /* __SOUND_USB_JOCKEY3_PLOYTEC_MIDI_H */

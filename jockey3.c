@@ -954,7 +954,7 @@ static u8 jockey3_get_next_midi_out_byte(struct jockey3_chip *chip)
 	if (snd_rawmidi_transmit(chip->midi_out_substream, &b, 1) != 1)
 		return PLOYTEC_MIDI_IDLE_BYTE;
 
-	return ploytec_midi_running_status_expand(&chip->midi_state, b, &chip->intf0->dev);
+	return ploytec_midi_running_status_expand(&chip->midi_state, b);
 }
 
 /*
