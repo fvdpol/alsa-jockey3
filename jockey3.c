@@ -193,9 +193,8 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * cannot tell the two apart. The buffers stay allocated JOCKEY3_*_XFER_SIZE
  * wide regardless of the N in use.
  *
- * A live N of 1 in both directions must be byte-for-byte identical to a
- * driver without coalescing: every packet loop below is keyed off the live
- * @n_pkts and degenerates to the original single-packet code path at N=1.
+ * A live N of 1 in both directions is the plain stream of one packet per URB:
+ * every packet loop below is keyed off the live @n_pkts.
  */
 #define JOCKEY3_PLAYBACK_N	8
 #define JOCKEY3_CAPTURE_N	8
@@ -249,9 +248,8 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * @n_shift: log2 of the Ploytec packets per URB ("N") the next resubmission
  *	will carry, in [0, 3]; @lock. Set by jockey3_pcm_hw_params() from the
  *	period size and reset to the default by jockey3_pcm_close(), so an idle
- *	direction never runs at a stale N. Changing it does not tear the ring
- *	down -- the wire cannot tell one N x 512 B transfer from N separate ones
- *	-- so each URB picks up the value at its next resubmission.
+ *	direction never runs at a stale N. Each URB picks the value up at its
+ *	next resubmission; see JOCKEY3_PLAYBACK_N.
  * @n_pkts: 1 << @n_shift, mirrored for loop bounds; @lock
  */
 struct jockey3_pcm_urb_stream {
@@ -301,9 +299,8 @@ struct jockey3_pcm_urb_stream {
  * @midi_in_buf: transfer buffer for @midi_in_urb
  * @midi_lock: protects the MIDI fields; IRQ-safe leaf
  * @midi_out_acc: accumulator for the MIDI OUT rate limiter; @midi_lock
- * @midi_rate_divisor: current_rate / PLOYTEC_PLAYBACK_FRAMES; @midi_lock.
- *	Derived from @current_rate and published here because the rate limiter
- *	runs in URB completion context and cannot take @rate_mutex.
+ * @midi_rate_divisor: current_rate / PLOYTEC_PLAYBACK_FRAMES; @midi_lock. See
+ *	jockey3_set_current_rate().
  * @midi_state: Running Status expander state; @midi_lock
  * @midi_stopping: see jockey3_pcm_urb_stream.stopping; @midi_lock
  * @midi_consec_errors: consecutive MIDI IN URB errors; @midi_lock
@@ -427,9 +424,9 @@ static void jockey3_set_current_rate(struct jockey3_chip *chip, unsigned int rat
  * Rate changes are serialized by chip->rate_mutex alone: jockey3_pcm_hw_params()
  * performs the whole stop/set-rate/start sequence while holding it, so any other
  * sleepable callback that takes the mutex is automatically excluded for the
- * duration. There is deliberately no separate "rate changing" flag to poll --
- * the only caller that could not take the mutex was .trigger, which runs in
- * atomic context and must not block at all.
+ * duration. There is deliberately no separate "rate changing" flag to poll:
+ * .trigger, the one callback that cannot take the mutex, runs in atomic context
+ * and must not wait for a rate change at all.
  */
 
 static void jockey3_set_rate_committed(struct jockey3_chip *chip, const int direction,
@@ -865,13 +862,7 @@ static void jockey3_capture_callback(struct urb *urb)
 		}
 	}
 
-	/*
-	 * Step 2: Safe Zone. ALSA core can't free 'substream' because
-	 * jockey3_pcm_sync_stop() waits for 'callbacks_active' to drain before
-	 * the core releases the buffer. Our lock is released here to avoid an
-	 * ABBA deadlock with ALSA's internal locking: snd_pcm_period_elapsed()
-	 * takes the stream lock, and the order is stream lock -> urb_stream->lock.
-	 */
+	/* Step 2: the safe zone, as in jockey3_playback_callback() */
 	if (period_elapsed && substream)
 		snd_pcm_period_elapsed(substream);
 
@@ -881,14 +872,7 @@ static void jockey3_capture_callback(struct urb *urb)
 		if (active && !--urb_stream->callbacks_active)
 			wake_up(&urb_stream->drain_wait);
 
-		/*
-		 * Keep resubmitting the URB while the interface is alive and
-		 * this direction has not given up (see
-		 * jockey3_urb_error_give_up()). The 'stopping' test and the
-		 * anchor+submit below must stay in this one critical section:
-		 * that is what stops a URB being re-added to an anchor
-		 * jockey3_stop_urbs() has already drained.
-		 */
+		/* Resubmit or stop, as in jockey3_playback_callback() */
 		if (!urb_stream->stopping && !jockey3_is_disconnected(chip) &&
 		    urb_stream->consec_errors < JOCKEY3_MAX_URB_ERRORS) {
 			urb->transfer_buffer_length = urb_stream->n_pkts * PLOYTEC_PKT_SIZE;
@@ -933,10 +917,7 @@ static u8 jockey3_get_next_midi_out_byte(struct jockey3_chip *chip)
 
 	guard(spinlock_irqsave)(&chip->midi_lock);
 
-	/*
-	 * Rate limit MIDI to ~2500 bytes/sec -- see the kernel-doc above for why
-	 * this sits below the device's 3125 bytes/sec MIDI line rate.
-	 */
+	/* The leaky bucket; see the kernel-doc above for the rate */
 	chip->midi_out_acc += 2500;
 	if (chip->midi_out_acc < chip->midi_rate_divisor)
 		return PLOYTEC_MIDI_IDLE_BYTE;
@@ -1323,8 +1304,8 @@ static void jockey3_stop_urbs(struct jockey3_chip *chip)
 	 * be in its safe zone once these return -- no separate drain is needed
 	 * here (jockey3_pcm_sync_stop() covers the ALSA buffer-teardown path).
 	 *
-	 * Worth spelling out for the anchored form, which keeps getting read as
-	 * a use-after-free: __usb_hcd_giveback_urb() does unanchor before
+	 * That holds for the anchored form too, although it reads like a
+	 * use-after-free: __usb_hcd_giveback_urb() does unanchor before
 	 * urb->complete(), so the kill loop cannot find a running handler on the
 	 * list. anchor->suspend_wakeups covers it -- raised before the unanchor
 	 * and dropped after complete() returns, and usb_kill_anchored_urbs()
@@ -1334,9 +1315,9 @@ static void jockey3_stop_urbs(struct jockey3_chip *chip)
 	usb_kill_anchored_urbs(&chip->playback.anchor);
 	usb_kill_anchored_urbs(&chip->capture.anchor);
 
-	/* after killing the URBs there will be no in-flight requests anymore since the callback
-	 * function has been called as part of the shutdown. The number of in-flight URBs should
-	 * therefore be zero at this point. Log an inconsistency error if not.
+	/*
+	 * Every completion handler has run, so no URB is in flight. Log it if
+	 * the counts disagree.
 	 */
 	if (atomic_read(&chip->playback.urbs_in_flight) != 0)
 		dev_err(&chip->intf0->dev, "Inconsistent URB in-flight count: playback=%d != 0\n",
@@ -1861,12 +1842,11 @@ static int jockey3_initialize_ploytec(struct jockey3_chip *chip, u32 *fw_version
  * carries, called "N" below for brevity: the largest power of two with
  * N * pkt_bytes <= period_bytes. A big period gets the full coalescing
  * saving, a tiny one falls back to N=1 automatically via .period_bytes_min.
- * Takes effect without tearing the URB ring down -- the firmware cannot tell
- * an N x 512 B bulk transfer apart from N separate 512 B ones, so each URB on
- * this direction simply picks up the new N at its own next resubmission; the
- * ring turns over onto it within at most JOCKEY3_N_URBS completions. Until it
- * has, jockey3_capture_callback() takes no more than the new N packets from
- * each URB. See re/streaming_overhead.md for the rationale and measurements.
+ * Takes effect without tearing the URB ring down (see JOCKEY3_PLAYBACK_N for
+ * why that is possible): each URB on this direction picks up the new N at its
+ * own next resubmission, so the ring turns over onto it within at most
+ * JOCKEY3_N_URBS completions. Until it has, jockey3_capture_callback() takes no
+ * more than the new N packets from each URB.
  *
  * Called unconditionally on every hw_params(), including when the rate is
  * unchanged and the URB ring is never touched: N is a per-open, per-period
@@ -1917,11 +1897,7 @@ static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
 {
 	int ret;
 
-	/*
-	 * rate_mutex is held across the whole stop/set-rate/start sequence, which
-	 * is what excludes a concurrent rate change from another substream: any
-	 * other sleepable path that needs a settled rate takes the same mutex.
-	 */
+	/* Held across the whole stop/set-rate/start sequence; see DOC: Locking */
 	guard(mutex)(&chip->rate_mutex);
 
 	if (jockey3_is_disconnected(chip))
@@ -2481,14 +2457,9 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	dev_idx = ret;
 
 	/*
-	 * Deliberately not snd_devm_card_new(): a managed card is freed from the
-	 * devres unwind inside usb_unbind_interface(), where snd_card_free()
-	 * blocks until userspace closes every file descriptor on the card. On an
-	 * unplug that unwind runs on the USB hub work queue, so one process
-	 * sitting on a PCM fd would stall hotplug for the whole hub. The card is
-	 * released from jockey3_disconnect() with snd_card_free_when_closed()
-	 * instead, which is what every other USB sound driver does; the
-	 * resources that outlive it go in card->private_free below.
+	 * Deliberately not snd_devm_card_new(); see DOC: Resource lifetime. What
+	 * the card needs until its last user is gone is freed from
+	 * card->private_free, set below.
 	 */
 	ret = snd_card_new(&intf->dev, index[dev_idx], id[dev_idx], THIS_MODULE,
 			   sizeof(struct jockey3_chip), &card);
@@ -2601,9 +2572,7 @@ err_free_card:
 	 * jockey3_free_resources() touches is NULL until it is allocated.
 	 *
 	 * snd_card_free_when_closed() rather than snd_card_free(), as in
-	 * jockey3_disconnect(): snd_card_register() creates the device nodes
-	 * before it can still fail, so userspace may have the card open, and
-	 * snd_card_free() would block probe until it lets go.
+	 * jockey3_disconnect(); see DOC: Resource lifetime.
 	 *
 	 * probe() owns the usb_device lock, as usb_driver_claim_interface()
 	 * requires, and every unbind takes the same lock (see
@@ -2673,9 +2642,8 @@ static void jockey3_disconnect(struct usb_interface *intf)
 
 		/*
 		 * snd_card_free_when_closed() disconnects the card now and frees
-		 * it once userspace has closed it -- it never blocks, which is
-		 * the whole point of not using a managed card (see the comment in
-		 * jockey3_probe()). It runs snd_pcm_stop(DISCONNECTED) under the
+		 * it once userspace has closed it, without blocking; see DOC:
+		 * Resource lifetime. It runs snd_pcm_stop(DISCONNECTED) under the
 		 * stream lock on the way, which drives our .trigger and clears
 		 * 'running' with the proper locking, so there is nothing to clear
 		 * here by hand. @chip lives in card->private_data and may be gone
