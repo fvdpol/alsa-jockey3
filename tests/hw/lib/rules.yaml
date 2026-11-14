@@ -67,7 +67,7 @@ benign:
     why: >
       The value is the metric. Its distribution is the early-warning signal for
       the rate-change path, more useful than any single verdict.
-  - pattern: 'stopped after \d+ consecutive URB errors; deferring recovery'
+  - pattern: '(?:Playback|Capture) stopped after \d+ consecutive URB errors(?:; deferring recovery)?$'
     metric: urb_error_giveup
     why: >
       Routine on unplug -- all eight in-flight URBs error at once -- so this is
