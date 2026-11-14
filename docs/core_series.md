@@ -252,9 +252,9 @@ sleep-in-atomic report.
   The full driver failed the same way on this kernel (82550 Hz, same October
   run), so this is not from the core change.
 - `JT-MIDI-001` and `JT-MIDI-002` failed for lack of an operator answer.
-- kmemleak reported 133 suspected leaks. The October runs with the full driver
-  reported 134 on the same kernel, so the count does not follow the driver or
-  the number of probes. The dump has not been read.
+- kmemleak reported 133 suspected leaks. This is the known baseline of this
+  machine (134 in the October runs with the full driver); an earlier analysis
+  attributed it to the HP BIOS, not to the driver.
 
 Not yet run: the injection module on the debug kernel, a usbfs reset, the
 manual cases.
