@@ -154,24 +154,32 @@ SERIES=origin/for-next..jockey3-v6-core bash tests/build/build_module_series.sh 
 1. **Hardware.** Done on the prod and debug kernels, see "Hardware results".
    Still to run: the injection module on the debug kernel, a usbfs reset with
    a stream running, the manual cases.
-2. **Cases that expect recovery.** Some catalog entries list "URB has stalled"
-   under `expect_dmesg`, and the power-cut cases (JT-RATE-004, the hotplug
-   power cycle) will now hit the new stall line, which is a `driver_fail`.
-   The first runs showed that a power cut is a plain disconnect and logs no
-   stall line, so only the "URB has stalled" expectations remain.
-3. **"deferring recovery".** The give-up message from patch 2 still ends in
-   those words. It is wrong for core, but a rule in `rules.yaml` matches it,
-   so it was left for a decision.
-4. **`pre_reset`/`post_reset` or nothing.** Dropping both would save another
+2. **Cases that expect recovery.** Some catalog entries list the old recovery
+   messages under `expect_dmesg`. They are allowances, never match on core,
+   and are needed again when recovery returns, so they stay.
+3. **`pre_reset`/`post_reset` or nothing.** Dropping both would save another
    50 lines; the USB core would then rebind the driver on a reset. Kept for
    now because the card surviving a reset is behavior users of v5 testing
    builds already have.
-5. **The follow-up series.** Not designed yet. The review list
+4. **The follow-up series.** Not designed yet. The review list
    (`hardening-review-1112.md` in the workspace, item B2) suggests that only
    one work item should run ladders, with the ioctls waiting on it. The stall
    check in core is the natural place for it to attach.
-6. **The rest of the review list.** `xfer_buf`, the comment volume,
-   `MODULE_SOFTDEP`, `runtime->delay` and the PM warning are untouched.
+5. **The rest of the review list**, state on 2026-11-13:
+
+   | Item | State |
+   |---|---|
+   | C1 `ktime_get_mono_fast_ns()` | gone with the recovery code |
+   | C2 `xfer_buf` | done: the helpers use stack buffers |
+   | C3 PM warning on resume | not seen in any run since 2026-10-20, with either driver; no change |
+   | C4 unratelimited logs | done by the diet: the rate refusal is `dev_dbg()`, prepare logs nothing |
+   | C5 `MODULE_SOFTDEP` | done |
+   | C6 `runtime->delay` | left for a follow-up: the PCM core uses it in its pointer checks, so it wants a latency measurement on hardware |
+   | C8 unused argument, forward declarations | done |
+   | C9 duplicated callback code (about 150 lines) | open; a refactor of the hot path needs a full hardware regression |
+   | C10 named frame sizes | done; the rest was in removed code |
+   | D comments | 1079 comment lines to 1481 of code (was 2068 to 2153). The `re/` references and the `dev_dbg()` traces stay: the first is a documented convention, and the test suite reads some of the second. A further editorial pass is open |
+   | "deferring recovery" | done; the rule on `core` and `main` matches both wordings |
 
 ## Decision: a stall is reported, not repaired (2026-11-13)
 
