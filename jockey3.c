@@ -765,9 +765,7 @@ static bool jockey3_urb_error_give_up(struct jockey3_chip *chip,
 	if (!crossed_limit)
 		return false;
 
-	dev_err(&chip->intf0->dev,
-		"%s stopped after %u consecutive URB errors; deferring recovery\n",
-		type, errors);
+	dev_err(&chip->intf0->dev, "%s stopped after %u consecutive URB errors\n", type, errors);
 
 	jockey3_report_xrun(urb_stream);
 
