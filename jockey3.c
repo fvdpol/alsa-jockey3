@@ -2898,4 +2898,3 @@ module_exit(jockey3_module_exit);
 MODULE_AUTHOR("Frank van de Pol <fvdpol@gmail.com>");
 MODULE_DESCRIPTION(CARD_NAME " ALSA Driver");
 MODULE_LICENSE("GPL");
-MODULE_SOFTDEP("pre: snd-pcm snd-rawmidi");
