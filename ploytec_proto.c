@@ -10,10 +10,12 @@
 #include "ploytec_proto.h"
 
 /*
- * None of the helpers below validate @intf/@xfer_buf for NULL: callers own
- * the chip's usb_interface and control-transfer buffer for the entire time
- * the PCM/rawmidi devices can be open, so these arguments are always valid
- * here.
+ * None of the helpers below validate @intf for NULL: callers own the chip's
+ * usb_interface for the entire time the PCM/rawmidi devices can be open, so
+ * it is always valid here.
+ *
+ * The transfer buffers are on the stack: usb_control_msg_send() and
+ * usb_control_msg_recv() copy through a buffer of their own.
  */
 
 /**
@@ -51,7 +53,6 @@ bool ploytec_ctrl_ep_unresponsive(int err)
 /**
  * ploytec_get_firmware - Read firmware version from the device
  * @intf: USB interface
- * @xfer_buf: Temporary transfer buffer (at least 3 bytes)
  * @fw_version: Optional, set to the packed firmware/hardware version on success
  *
  * Performs a request to the device to retrieve the firmware and/or hardware version.
@@ -60,10 +61,10 @@ bool ploytec_ctrl_ep_unresponsive(int err)
  *
  * Return: 0 on success, negative errno on failure.
  */
-int ploytec_get_firmware(struct usb_interface *intf, void *xfer_buf, u32 *fw_version)
+int ploytec_get_firmware(struct usb_interface *intf, u32 *fw_version)
 {
 	struct usb_device *dev = interface_to_usbdev(intf);
-	u8 *buf = xfer_buf;
+	u8 buf[3];
 	int ret;
 
 	ret = usb_control_msg_recv(dev, 0, PLOYTEC_REQ_FIRMWARE, PLOYTEC_REQ_FIRMWARE_TYPE, 0, 0,
@@ -83,31 +84,22 @@ int ploytec_get_firmware(struct usb_interface *intf, void *xfer_buf, u32 *fw_ver
 /**
  * ploytec_get_status - Read device status byte
  * @intf: USB interface
- * @xfer_buf: Temporary transfer buffer (at least 1 byte)
  * @status: Pointer to store the status byte
  *
  * Return: 0 on success, negative errno on failure.
  */
-int ploytec_get_status(struct usb_interface *intf, void *xfer_buf, u8 *status)
+int ploytec_get_status(struct usb_interface *intf, u8 *status)
 {
 	struct usb_device *dev = interface_to_usbdev(intf);
-	u8 *buf = xfer_buf;
-	int ret;
 
 	// Read Status (Request 0x49)
-	ret = usb_control_msg_recv(dev, 0, PLOYTEC_REQ_STATUS, PLOYTEC_REQ_STATUS_TYPE, 0, 0,
-				   buf, 1, PLOYTEC_CTRL_TIMEOUT_MS, GFP_KERNEL);
-	if (ret < 0)
-		return ret;
-
-	*status = buf[0];
-	return 0;
+	return usb_control_msg_recv(dev, 0, PLOYTEC_REQ_STATUS, PLOYTEC_REQ_STATUS_TYPE, 0, 0,
+				    status, 1, PLOYTEC_CTRL_TIMEOUT_MS, GFP_KERNEL);
 }
 
 /**
  * ploytec_initialize_device - Perform Ploytec handshake sequence as observed in USB traces.
  * @intf: USB interface
- * @xfer_buf: Temporary transfer buffer
  * @bounce_alt0: drive both interfaces to alt 0 before selecting alt 1, which
  *	the vendors do only when changing the rate of a running device
  * @fw_version: Optional, set to the packed firmware/hardware version on success
@@ -118,8 +110,7 @@ int ploytec_get_status(struct usb_interface *intf, void *xfer_buf, u8 *status)
  *
  * Return: 0 on success, negative errno on failure.
  */
-int ploytec_initialize_device(struct usb_interface *intf, void *xfer_buf, bool bounce_alt0,
-			      u32 *fw_version)
+int ploytec_initialize_device(struct usb_interface *intf, bool bounce_alt0, u32 *fw_version)
 {
 	struct usb_device *dev = interface_to_usbdev(intf);
 	const unsigned int halt_pipes[] = {
@@ -144,7 +135,7 @@ int ploytec_initialize_device(struct usb_interface *intf, void *xfer_buf, bool b
 	 * reset. A device that merely refuses the request is fine; one that
 	 * has stopped answering is not.
 	 */
-	ret = ploytec_get_firmware(intf, xfer_buf, fw_version);
+	ret = ploytec_get_firmware(intf, fw_version);
 	if (ret < 0) {
 		dev_warn(&intf->dev, "Firmware version read failed: %d\n", ret);
 		if (ploytec_ctrl_ep_unresponsive(ret))
@@ -206,13 +197,12 @@ int ploytec_initialize_device(struct usb_interface *intf, void *xfer_buf, bool b
 		}
 	}
 
-	return ploytec_get_status(intf, xfer_buf, &status);
+	return ploytec_get_status(intf, &status);
 }
 
 /**
  * ploytec_start_streaming - Trigger the device to start streaming
  * @intf: USB interface
- * @xfer_buf: Temporary transfer buffer
  *
  * Reads the status byte and writes it back with the STREAMING bit set. The
  * write is unconditional, which is the whole point: the device already
@@ -226,13 +216,13 @@ int ploytec_initialize_device(struct usb_interface *intf, void *xfer_buf, bool b
  *
  * Return: 0 on success, negative errno on failure.
  */
-int ploytec_start_streaming(struct usb_interface *intf, void *xfer_buf)
+int ploytec_start_streaming(struct usb_interface *intf)
 {
 	struct usb_device *dev = interface_to_usbdev(intf);
 	u8 status;
 	int ret;
 
-	ret = ploytec_get_status(intf, xfer_buf, &status);
+	ret = ploytec_get_status(intf, &status);
 	if (ret < 0)
 		return ret;
 	dev_dbg(&intf->dev, "Start Streaming: Status: 0x%02x\n", status);
@@ -245,7 +235,6 @@ int ploytec_start_streaming(struct usb_interface *intf, void *xfer_buf)
 /**
  * ploytec_get_rate - Read hardware sample rate
  * @intf: USB interface
- * @xfer_buf: Temporary transfer buffer
  * @index: wIndex to read from -- PLOYTEC_RATE_IDX_DEVICE before programming,
  *	PLOYTEC_RATE_IDX_PCM_IN to verify afterwards
  * @rate: Pointer to store the rate
@@ -256,10 +245,10 @@ int ploytec_start_streaming(struct usb_interface *intf, void *xfer_buf)
  *
  * Return: 0 on success, negative errno on failure.
  */
-int ploytec_get_rate(struct usb_interface *intf, void *xfer_buf, u16 index, u32 *rate)
+int ploytec_get_rate(struct usb_interface *intf, u16 index, u32 *rate)
 {
 	struct usb_device *dev = interface_to_usbdev(intf);
-	u8 *buf = xfer_buf;
+	u8 buf[3];
 	int ret;
 
 	ret = usb_control_msg_recv(dev, 0, PLOYTEC_REQ_GET_RATE, PLOYTEC_REQ_GET_RATE_TYPE,
@@ -275,7 +264,6 @@ int ploytec_get_rate(struct usb_interface *intf, void *xfer_buf, u16 index, u32 
 /**
  * ploytec_set_rate - Set hardware sample rate
  * @intf: USB interface
- * @xfer_buf: Temporary transfer buffer
  * @rate: Sample rate in Hz
  * @cold_init: true when this programs the rate as part of bringing the device
  *	up, false when it changes the rate of a device already running
@@ -293,7 +281,7 @@ int ploytec_get_rate(struct usb_interface *intf, void *xfer_buf, u16 index, u32 
  * detects a mismatch, which is only logged), negative errno if a control
  * transfer fails.
  */
-int ploytec_set_rate(struct usb_interface *intf, void *xfer_buf, u32 rate, bool cold_init)
+int ploytec_set_rate(struct usb_interface *intf, u32 rate, bool cold_init)
 {
 	static const u16 burst_index[] = {
 		PLOYTEC_RATE_IDX_PCM_IN,
@@ -303,7 +291,7 @@ int ploytec_set_rate(struct usb_interface *intf, void *xfer_buf, u32 rate, bool 
 		PLOYTEC_RATE_IDX_PCM_IN,
 	};
 	struct usb_device *dev = interface_to_usbdev(intf);
-	u8 *buf = xfer_buf;
+	u8 buf[3];
 	u32 current_hw_rate = 0;
 	unsigned int i;
 	int ret;
@@ -345,7 +333,7 @@ int ploytec_set_rate(struct usb_interface *intf, void *xfer_buf, u32 rate, bool 
 		}
 	}
 
-	if (ploytec_get_rate(intf, xfer_buf, PLOYTEC_RATE_IDX_PCM_IN, &current_hw_rate) == 0) {
+	if (ploytec_get_rate(intf, PLOYTEC_RATE_IDX_PCM_IN, &current_hw_rate) == 0) {
 		if (current_hw_rate != rate)
 			dev_warn(&intf->dev, "Rate mismatch! Requested %u Hz, Hardware at %u Hz\n",
 				 rate, current_hw_rate);

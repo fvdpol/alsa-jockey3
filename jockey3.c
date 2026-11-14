@@ -287,10 +287,6 @@ struct jockey3_pcm_urb_stream {
  * @intf1: interface 1, claimed explicitly because it owns EP 0x86
  * @pcm: the PCM device; read-only after probe
  * @rmidi: the rawmidi device; read-only after probe
- * @xfer_buf: bounce buffer for EP0 control transfers, USB_XFER_BUF_SIZE bytes.
- *	Serialized by @rate_mutex once the card is live. The one exception is
- *	jockey3_initialize(), which runs from probe before the card is
- *	registered, so it is the only user in existence.
  * @rate_mutex: serializes sample-rate changes and the URB stop/start that goes
  *	with them; process context only, outermost lock
  * @flags: JOCKEY3_FLAG_* bits, atomic bitops
@@ -321,7 +317,6 @@ struct jockey3_chip {
 	struct usb_interface *intf1;
 	struct snd_pcm *pcm;
 	struct snd_rawmidi *rmidi;
-	unsigned char *xfer_buf;
 	struct mutex rate_mutex;	/* serializes rate changes; outermost lock */
 	unsigned long flags;
 	unsigned int current_rate;
@@ -1527,14 +1522,13 @@ static int jockey3_set_rate(struct jockey3_chip *chip, unsigned int rate, bool c
 
 	dev_dbg(&chip->intf0->dev, "Setting rate to %u Hz\n", rate);
 
-	ret = ploytec_initialize_device(chip->intf0, chip->xfer_buf, !cold_init, NULL);
+	ret = ploytec_initialize_device(chip->intf0, !cold_init, NULL);
 	if (ret < 0) {
 		jockey3_rate_step_failed(chip, ret, "Failed to initialize device to change rate");
 		return ret;
 	}
 
-	ret = ploytec_get_rate(chip->intf0, chip->xfer_buf, PLOYTEC_RATE_IDX_DEVICE,
-			       &current_hw_rate);
+	ret = ploytec_get_rate(chip->intf0, PLOYTEC_RATE_IDX_DEVICE, &current_hw_rate);
 	if (ret < 0) {
 		jockey3_rate_step_failed(chip, ret, "Failed to read current hardware rate");
 		return ret;
@@ -1553,12 +1547,12 @@ static int jockey3_set_rate(struct jockey3_chip *chip, unsigned int rate, bool c
 	 * against chip->current_rate before getting here.
 	 */
 	dev_dbg(&chip->intf0->dev, "Setting hardware rate: %u Hz\n", rate);
-	ret = ploytec_set_rate(chip->intf0, chip->xfer_buf, rate, cold_init);
+	ret = ploytec_set_rate(chip->intf0, rate, cold_init);
 	if (ret < 0) {
 		jockey3_rate_step_failed(chip, ret, "Failed to set rate");
 		return ret;
 	}
-	ret = ploytec_start_streaming(chip->intf0, chip->xfer_buf);
+	ret = ploytec_start_streaming(chip->intf0);
 	if (ret < 0) {
 		jockey3_rate_step_failed(chip, ret, "Failed to start streaming after rate change");
 		return ret;
@@ -1843,13 +1837,13 @@ static int jockey3_initialize_ploytec(struct jockey3_chip *chip, u32 *fw_version
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
 
-	ret = ploytec_initialize_device(chip->intf0, chip->xfer_buf, false, fw_version);
+	ret = ploytec_initialize_device(chip->intf0, false, fw_version);
 	if (ret < 0) {
 		dev_err(&chip->intf0->dev, "Ploytec failed to initialize: %d\n", ret);
 		return ret;
 	}
 
-	ret = ploytec_start_streaming(chip->intf0, chip->xfer_buf);
+	ret = ploytec_start_streaming(chip->intf0);
 	if (ret < 0) {
 		dev_err(&chip->intf0->dev, "Ploytec failed to start streaming: %d\n", ret);
 		return ret;
@@ -2238,7 +2232,6 @@ static void jockey3_free_resources(struct jockey3_chip *chip)
 	}
 	usb_free_urb(chip->midi_in_urb);
 	kfree(chip->midi_in_buf);
-	kfree(chip->xfer_buf);
 
 	mutex_destroy(&chip->rate_mutex);
 
@@ -2558,12 +2551,6 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	chip->capture.n_shift = ilog2(JOCKEY3_CAPTURE_N);
 	chip->capture.n_pkts = JOCKEY3_CAPTURE_N;
 	INIT_DELAYED_WORK(&chip->stall_work, jockey3_stall_work);
-
-	chip->xfer_buf = kmalloc(USB_XFER_BUF_SIZE, GFP_KERNEL);
-	if (!chip->xfer_buf) {
-		ret = -ENOMEM;
-		goto err_free_card;
-	}
 
 	ret = jockey3_init_midi_urb(chip);
 	if (ret < 0)
