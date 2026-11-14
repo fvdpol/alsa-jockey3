@@ -1597,7 +1597,7 @@ static const struct snd_pcm_hardware jockey3_pcm_hw_playback = {
 	 * packet, the smallest a URB can ever carry (N=1), or a period boundary
 	 * inside a URB could be missed entirely.
 	 */
-	.period_bytes_min	= PLOYTEC_PLAYBACK_FRAMES * 4 * 3,
+	.period_bytes_min	= PLOYTEC_PLAYBACK_FRAMES * PLOYTEC_PLAYBACK_PCM_FRAME_SIZE,
 	.period_bytes_max	= 512 * 1024,
 	.periods_min		= 2,
 	.periods_max		= 1024,
@@ -1618,7 +1618,7 @@ static const struct snd_pcm_hardware jockey3_pcm_hw_capture = {
 	 * 144 bytes each; see the playback .period_bytes_min comment above for
 	 * why the minimum must cover at least one packet.
 	 */
-	.period_bytes_min	= PLOYTEC_CAPTURE_FRAMES * 6 * 3,
+	.period_bytes_min	= PLOYTEC_CAPTURE_FRAMES * PLOYTEC_CAPTURE_PCM_FRAME_SIZE,
 	.period_bytes_max	= 512 * 1024,
 	.periods_min		= 2,
 	.periods_max		= 1024,
@@ -1879,8 +1879,9 @@ static void jockey3_pcm_set_n(struct jockey3_chip *chip, struct snd_pcm_substrea
 		jockey3_get_pcm_urb_stream(chip, substream->stream);
 	unsigned int period_bytes = params_period_bytes(hw_params);
 	bool is_playback = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
-	unsigned int pkt_bytes = is_playback ? PLOYTEC_PLAYBACK_FRAMES * 4 * 3 :
-						  PLOYTEC_CAPTURE_FRAMES * 6 * 3;
+	unsigned int pkt_bytes = is_playback ?
+		PLOYTEC_PLAYBACK_FRAMES * PLOYTEC_PLAYBACK_PCM_FRAME_SIZE :
+		PLOYTEC_CAPTURE_FRAMES * PLOYTEC_CAPTURE_PCM_FRAME_SIZE;
 	unsigned int max_n = is_playback ? JOCKEY3_PLAYBACK_N : JOCKEY3_CAPTURE_N;
 	unsigned int n = max(period_bytes / pkt_bytes, 1U);
 	u8 n_shift = clamp_t(u8, ilog2(n), 0, ilog2(max_n));
