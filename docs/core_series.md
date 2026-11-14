@@ -178,7 +178,7 @@ SERIES=origin/for-next..jockey3-v6-core bash tests/build/build_module_series.sh 
    | C8 unused argument, forward declarations | done |
    | C9 duplicated callback code (about 150 lines) | open; a refactor of the hot path needs a full hardware regression |
    | C10 named frame sizes | done; the rest was in removed code |
-   | D comments | 1079 comment lines to 1481 of code (was 2068 to 2153). The `re/` references and the `dev_dbg()` traces stay: the first is a documented convention, and the test suite reads some of the second. A further editorial pass is open |
+   | D comments | policy (Frank, 2026-11-13): the comments stand in for the device specification that does not exist, so what explains the device or a decision stays; only repetition and history go. One pass done on that basis (14 places, 32 lines net). The `re/` references and the `dev_dbg()` traces stay |
    | "deferring recovery" | done; the rule on `core` and `main` matches both wordings |
 
 ## Decision: a stall is reported, not repaired (2026-11-13)
