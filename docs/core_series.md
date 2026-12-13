@@ -118,11 +118,12 @@ initialization sequence.
 | `series/v6-core` | this one | the core driver as 13 patches, on the same setup commit `475e468` |
 | `jockey3-v6-core` | `~/sound` | the export of `series/v6-core` on `origin/for-next` |
 
-Patches 1 to 7 of `series/v6-core` are the same commits as in `series/v6`.
+Patches 1 to 7 started as the same commits as in `series/v6`; folds 3 and 4
+have changed them since.
 
 | # | Patch | Compared with v6 |
 |---|---|---|
-| 1-7 | probe, streams, playback, capture, KUnit, codec, coalescing | unchanged |
+| 1-7 | probe, streams, playback, capture, KUnit, codec, coalescing | cleanups only (folds 3 and 4) |
 | 8 | Report a stalled stream | new; replaces "Recover a stalled stream" and the watchdog |
 | 9 | Add sample rate switching | no check or recovery after the change; adds `rate_mutex` |
 | 10 | Add MIDI support | two recovery re-arm calls dropped |
@@ -264,5 +265,40 @@ sleep-in-atomic report.
   machine (134 in the October runs with the full driver); an earlier analysis
   attributed it to the HP BIOS, not to the driver.
 
-Not yet run: the injection module on the debug kernel, a usbfs reset, the
+### Debug kernel, final tip
+
+Module `fa896064` (after folds 3 and 4), same kernel, run
+`x86_64-debug/20261114T010154Z-functional`: 18 pass, 4 pass with xruns, 3 fail,
+4 pending, 6 skip, nothing unclassified. No KASAN or lockdep report and no
+stall line during the run.
+
+- `JT-PCM-010` passes this time, so the capture stall it showed before is
+  intermittent.
+- `JT-RATE-001` failed on the capture clock again, at 96000 Hz this time. It is
+  the only failure not explained by a missing operator.
+
+### An idle capture stall (2026-11-14)
+
+The rig was left running after that run, module loaded, no stream open. At
+06:07:11, about four and a half hours after the run ended, the driver logged
+`Capture stream stalled`. Nothing else was logged around it: no URB error, no
+USB event, no resume. There was no "completing URBs again" line up to
+2026-12-13, so capture was dead for 29 days.
+
+A passive two-second usbmon capture on 2026-12-13, still in that state:
+
+| Endpoint | Traffic |
+|---|---|
+| `0x05` playback | 2246 URBs submitted and completed, all status 0 |
+| `0x86` capture | none: no completion, no error, no submission |
+| `0x83` MIDI in | none, which is normal with no controls moved |
+
+So the device and the link work, and only the capture endpoint is silent. Seen
+once, on the debug kernel. What it changes: a stall does not need xrun load or
+a running stream. A device that was left plugged in can have no capture when
+it is next opened, until one of the events listed above restarts the rings.
+Whether the host or the device stopped is not known.
+
+Not yet run: the `functional` profile on the prod kernel with the final tip
+(`c1632d65`), the injection module on the debug kernel, a usbfs reset, the
 manual cases.
