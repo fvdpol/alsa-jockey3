@@ -347,5 +347,26 @@ cases ran for the first time.
   than on the prod kernel. Playback had no audible glitches on the debug
   kernel (Frank), unlike on the EliteDesk.
 
+#### Attempts to get lockdep coverage on the notebook
+
+Booting with `acpiphp.disable=1` avoids the PCI hotplug report, and lockdep is
+still on when the driver is loaded. The next limit is its dependency table
+(`CONFIG_LOCKDEP_BITS=15`, 32768 entries): this machine uses 30930 of them
+right after boot, before the driver is loaded.
+
+| Run (debug, `e4ffaeb9`) | Covered by lockdep, no report | Table full |
+|---|---|---|
+| `20261213T220110Z-functional` | `JT-PROBE-001` x5, `JT-PROBE-002` (50 bind cycles) | in the first replug of `JT-PROBE-003`; the runner stopped there |
+| `20261213T230407Z-functional` | module load and first probe | 0.2 s into the suspend of `JT-PM-002`, in the USB hub suspend code |
+
+So suspend, unplug and replug still have no lockdep coverage on the notebook. A
+full run there needs a kernel with a larger `CONFIG_LOCKDEP_BITS`.
+
+The suspend in the second run was aborted: the xHCI controller returned -16
+and the machine never slept. The Jockey was reset on resume without any driver
+message, but the suspend result to rely on is the one in
+`20261213T205732Z-functional`, which slept about 15 s. Unplug and replug in
+the second run were clean.
+
 Not yet run: the injection module on the debug kernel, a usbfs reset, the
 manual cases with lockdep active.
