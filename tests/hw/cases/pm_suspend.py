@@ -11,6 +11,11 @@ the machine comes back and the card is usable without reloading the driver.
 This case suspends the machine it is running on. That is worth stating twice:
 if the machine does not wake, the run ends here, and the evidence is on the
 serial console.
+
+Keyboard or mouse input around the suspend -- even releasing the Enter key
+that started the run -- can abort it or wake the machine at once, so the case
+waits for the operator's hands to come off first, and fails when the machine
+was back before the alarm was due.
 """
 
 import os
@@ -24,6 +29,9 @@ sys.path.insert(0, os.path.normpath(
 from lib.case import Case          # noqa: E402
 from lib import alsa, priv         # noqa: E402
 
+# The RTC alarm has a resolution of one second.
+ALARM_TOLERANCE_S = 1
+
 
 def main():
     c = Case()
@@ -33,8 +41,14 @@ def main():
     c.require_card()
 
     sleep_s = int(c.params.get("sleep_seconds", 10))
+    settle_s = float(c.params.get("settle_seconds", 5))
 
     before = alsa.substreams(c.card)
+
+    c.progress(f"suspending in {settle_s:g}s -- keep off the keyboard and mouse "
+               "until the machine is back")
+    time.sleep(settle_s)
+
     t0 = time.time()
     rc, _out, err = priv.rtcwake_mem(sleep_s)
     elapsed = time.time() - t0
@@ -47,6 +61,12 @@ def main():
         c.done()
 
     c.metric("cycle_s", round(elapsed, 1))
+
+    woke_early = elapsed < sleep_s - ALARM_TOLERANCE_S
+    if woke_early:
+        c.fail(f"machine was back after {elapsed:.1f}s of a {sleep_s}s sleep: "
+               "something other than the alarm woke it (keyboard or mouse?)")
+
     # rtcwake returns as soon as the kernel is back; give USB re-enumeration
     # a moment before deciding the card is gone.
     deadline = time.time() + 15
@@ -61,7 +81,9 @@ def main():
         c.fail("card did not come back after resume")
         c.done()
 
-    c.metric("resume_ms", round((time.time() - t0 - sleep_s) * 1000, 1))
+    # Measured from when the alarm was due, so it means nothing without one.
+    if not woke_early:
+        c.metric("resume_ms", round((time.time() - t0 - sleep_s) * 1000, 1))
 
     after = alsa.substreams(idx)
     for kind in ("playback", "capture", "rawmidi"):
