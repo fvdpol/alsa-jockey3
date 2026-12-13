@@ -332,9 +332,13 @@ cases ran for the first time.
   same `srcversion` as `e4ffaeb9` (`7B11D025BAF9A00A0A2CBAF`), so the driver
   source is the same, but the kernel was 7.3.0-rc7. The manual cases (suspend
   during playback, unplug, replug) have no lockdep coverage on either machine.
-- kmemleak reported 6 suspected leaks at 705 s, not yet looked at. The HP BIOS
-  baseline does not apply to this machine.
-- The kernel log of the debug run ends at `JT-PM-001`, before the manual cases.
+- kmemleak reported 6 suspected leaks (`kmemleak.txt` in the run folder). All
+  six are ACPI parser objects allocated while `iwlwifi` probed at boot, not
+  driver memory.
+- The manual cases are in `dmesg-manual.txt`, since the run's own log ends at
+  `JT-PM-001`. Suspend with playback running slept about 15 s in s2idle with no
+  driver message. The unplug pulled the whole hub, gave only the expected -71
+  and -108 URB lines, and the card came back on replug.
 - `JT-PM-001` slept about 10 s of the 10 s asked, the first real use of its
   early-wake check.
 - `JT-RATE-001` passes on this debug kernel: 100 changes, 0 xruns. The
