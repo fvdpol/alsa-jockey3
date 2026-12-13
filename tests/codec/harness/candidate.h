@@ -20,11 +20,11 @@
  *
  * The contract is the *batch* API rather than a single frame, deliberately.
  * The driver always encodes up to 10 frames and decodes up to 8 in one call,
- * so a candidate is free to optimize across frames - reusing loaded words,
- * unrolling across frame boundaries, or going wider with SIMD. That avenue is
- * invisible to a per-frame interface. For the common case of an algorithm
- * that genuinely works one frame at a time, PLOYTEC_CANDIDATE_FROM_FRAME()
- * generates the batch wrappers.
+ * so a candidate is free to optimize across frames - reusing loaded words or
+ * unrolling across frame boundaries. That avenue is invisible to a per-frame
+ * interface. SSE and NEON are not available, as in the kernel. For the common
+ * case of an algorithm that genuinely works one frame at a time,
+ * PLOYTEC_CANDIDATE_FROM_FRAME() generates the batch wrappers.
  *
  * (C) 2026 Frank van de Pol <fvdpol@gmail.com>
  */

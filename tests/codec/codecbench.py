@@ -107,6 +107,25 @@ VARIANTS = {
 # Which variant the harness uses as its oracle.
 REFERENCE_VARIANT = "reference"
 
+# The kernel is built without FP/SIMD registers, but plain user-space -O2 lets
+# GCC vectorize with them: it did so for the 64-bit decode, so the benchmark
+# timed code the driver never runs. These are the flags arch/*/Makefile uses.
+# The 32-bit Arm and RISC-V baselines have no SIMD to turn off.
+X86_KERNEL_CFLAGS = ["-mno-sse", "-mno-mmx", "-mno-sse2", "-mno-3dnow",
+                     "-mno-avx", "-mno-sse4a", "-mno-80387"]
+KERNEL_CFLAGS = {
+    "x86_64": X86_KERNEL_CFLAGS,
+    "i386": X86_KERNEL_CFLAGS,
+    "i686": X86_KERNEL_CFLAGS,
+    "aarch64": ["-mgeneral-regs-only"],
+}
+
+
+def kernel_cflags(cross=None):
+    """Flags that keep codec objects to the registers kernel code may use."""
+    arch = cross.split("-")[0] if cross else platform.machine()
+    return KERNEL_CFLAGS.get(arch, [])
+
 
 def run(cmd, **kwargs):
     """Run a command, echoing it when it fails."""
@@ -164,6 +183,8 @@ def copy_driver_sources(cross=None):
         # platform.machine() value, and is meant to run under an emulator.
         "build_target": platform.machine(),
         "build_cross": cross,
+        # Part of what was measured, so check_sync() compares it too.
+        "kernel_cflags": kernel_cflags(cross),
         "sources": entries,
     }
     with open(MANIFEST, "w", encoding="utf-8") as f:
@@ -196,6 +217,10 @@ def check_sync(quiet=False):
         print(f"  binary: built for {manifest.get('build_target', 'unknown')}, "
               f"this machine is {platform.machine()} "
               f"-- looks synced from another machine, not built here")
+        ok = False
+
+    if manifest.get("kernel_cflags") != kernel_cflags(manifest.get("build_cross")):
+        print("  binary: built with different kernel_cflags than this script uses")
         ok = False
 
     for name, recorded in manifest["sources"].items():
@@ -347,6 +372,9 @@ def build(args):
     if args.static:
         cflags.append("-static")
 
+    # Codec objects only: the harness itself needs floating point.
+    codec_cflags = cflags + kernel_cflags(args.cross)
+
     objects = []
 
     # One object per driver variant, all from the same copied file.
@@ -355,14 +383,14 @@ def build(args):
         obj = os.path.join(BUILD_DIR, f"ploytec_codec_{variant}.o")
         extra = [f"-D{d}" for d in defines]
         extra += [f"-D{sym}={variant}_{sym}" for sym in PUBLIC_SYMBOLS]
-        if compile_one(cc, cflags, codec_src, obj, extra) != 0:
+        if compile_one(cc, codec_cflags, codec_src, obj, extra) != 0:
             return 1
         objects.append(obj)
 
     candidates = discover_candidates()
     for name, path in candidates:
         obj = os.path.join(BUILD_DIR, f"candidate_{name}.o")
-        if compile_one(cc, cflags, path, obj) != 0:
+        if compile_one(cc, codec_cflags, path, obj) != 0:
             return 1
         objects.append(obj)
 

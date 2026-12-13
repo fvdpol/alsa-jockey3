@@ -332,6 +332,14 @@ calibration burst to size the run, and a clobber barrier rather than the old
 trick of feeding output back into the input (which changed the data being
 measured).
 
+The codec objects are built with the kernel's own FP/SIMD flags
+(`-mno-sse ...`, `-mgeneral-regs-only`). With plain `-O2`, GCC vectorizes the
+64-bit decode with SSE or NEON, which kernel code cannot use; on a Core
+i7-8700T that measured 10.0 ns/frame against 7.1 ns for the code the driver
+runs. `opt64` decode figures for x86_64 and arm64 from before 2026-12-13 are of
+such vectorized code. Encode, the reference and `opt32` did not change on the
+i7-8700T; the effect on arm64 has not been measured.
+
 **Choosing `--duration`.** Short runs are dominated by scheduler and thermal
 noise. The tool reports relative standard deviation across repeats and flags
 anything above 5%:
@@ -397,8 +405,9 @@ is nothing to register by hand and no C file to edit.
 If your algorithm genuinely works one frame at a time,
 `PLOYTEC_CANDIDATE_FROM_FRAME()` writes the batch wrappers for you. Prefer the
 batch form when you can: the driver always passes 10 or 8 frames at once, so
-there is room to reuse loaded words, unroll across frame boundaries, or go
-wider with SIMD — an avenue a per-frame interface hides entirely.
+there is room to reuse loaded words or unroll across frame boundaries — an
+avenue a per-frame interface hides entirely. Candidates are built with the
+kernel's FP/SIMD flags as well, so SSE or NEON intrinsics do not compile.
 
 **2. Prove it.**
 
