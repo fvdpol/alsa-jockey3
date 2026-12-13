@@ -309,6 +309,39 @@ load or a running stream. A device that was left plugged in can have no capture
 when it is next opened at the same rate, until one of the events listed above
 restarts the rings.
 
-Not yet run: the `functional` profile on the prod kernel with the final tip
-(`c1632d65`), the injection module on the debug kernel, a usbfs reset, the
-manual cases.
+### Notebook, rebased tip (2026-12-13)
+
+Dell Latitude 5540, i7-1370P, Debian 13, docked, kernel `7.4.0-rc6`, series tip
+`53eda022487b`. The firmware has no S3, so suspend here is s2idle. The manual
+cases ran for the first time.
+
+| Run | Module (build-id) | Result |
+|---|---|---|
+| `x86_64-prod/20261213T184941Z-functional` | `8f465e5f` | 30 pass, 5 skip, 0 fail. No stall line. |
+| `x86_64-debug/20261213T205732Z-functional` | `e4ffaeb9` | 28 pass, 6 skip, 1 fail. No stall line, no KASAN or sleep-in-atomic report. **No lockdep coverage**, see below. |
+
+- The one failure is `JT-MIDI-001`: the operator was not at the device in time.
+- **Lockdep was already off when the driver was loaded.** It reported a
+  possible circular dependency between `pci_rescan_remove_lock` and the pciehp
+  `reset_lock` 20 s into boot, when a Thunderbolt port found no card after
+  resume. That is PCI hotplug code (`pciehp` against `acpiphp`); the driver was
+  loaded at 241 s. Lockdep turns itself off at its first report, so this run
+  says nothing about the driver's locking.
+- The lockdep result for this driver is therefore still the EliteDesk run
+  `x86_64-debug/20261114T010154Z-functional`. Its module `fa896064` has the
+  same `srcversion` as `e4ffaeb9` (`7B11D025BAF9A00A0A2CBAF`), so the driver
+  source is the same, but the kernel was 7.3.0-rc7. The manual cases (suspend
+  during playback, unplug, replug) have no lockdep coverage on either machine.
+- kmemleak reported 6 suspected leaks at 705 s, not yet looked at. The HP BIOS
+  baseline does not apply to this machine.
+- The kernel log of the debug run ends at `JT-PM-001`, before the manual cases.
+- `JT-PM-001` slept about 10 s of the 10 s asked, the first real use of its
+  early-wake check.
+- `JT-RATE-001` passes on this debug kernel: 100 changes, 0 xruns. The
+  EliteDesk had 63 xruns and a capture clock failure there. `JT-PCM-010` still
+  has xruns at short periods (up to 120 frames playback, 64 capture), far more
+  than on the prod kernel. Playback had no audible glitches on the debug
+  kernel (Frank), unlike on the EliteDesk.
+
+Not yet run: the injection module on the debug kernel, a usbfs reset, the
+manual cases with lockdep active.
