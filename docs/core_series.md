@@ -293,11 +293,21 @@ A passive two-second usbmon capture on 2026-12-13, still in that state:
 | `0x86` capture | none: no completion, no error, no submission |
 | `0x83` MIDI in | none, which is normal with no controls moved |
 
-So the device and the link work, and only the capture endpoint is silent. Seen
-once, on the debug kernel. What it changes: a stall does not need xrun load or
-a running stream. A device that was left plugged in can have no capture when
-it is next opened, until one of the events listed above restarts the rings.
-Whether the host or the device stopped is not known.
+An xHCI debugfs dump taken in the same state shows endpoint `0x86` in the
+`running` state with no error count, and the enqueue and dequeue pointers of
+its ring 8 TRBs apart: all 8 capture URBs are queued and waiting for data. The
+driver and the host did not lose them. That points at the device, which stopped
+answering on this endpoint only. It is not proof: a controller that stopped
+scheduling the endpoint would look the same.
+
+A rate change ended it. The first `arecord` at 44100 Hz after the dump ran at
+once, and so did 48000, 88200 and 96000 Hz. usbmon showed `0x86` completing
+again after that.
+
+Seen once, on the debug kernel. What it changes: a stall does not need xrun
+load or a running stream. A device that was left plugged in can have no capture
+when it is next opened at the same rate, until one of the events listed above
+restarts the rings.
 
 Not yet run: the `functional` profile on the prod kernel with the final tip
 (`c1632d65`), the injection module on the debug kernel, a usbfs reset, the
