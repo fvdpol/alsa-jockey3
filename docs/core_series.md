@@ -379,9 +379,13 @@ times as large. Booted with `acpiphp.disable=1`.
 driver's locking on 7.4.0-rc6 for every case in the profile that can run here,
 including unplug, replug and suspend during playback.
 
-- No stall line in the runner's log, which ends before the manual cases. The
-  kernel's taint flags after the manual cases show no KASAN report and no
-  `WARN`.
+- No stall line and no KASAN report, in the runner's log or in
+  `dmesg-manual.txt`, the whole boot's kernel log up to shutdown, saved from the
+  journal afterwards. That log covers the manual cases.
+- It has one lockdep report, 13 minutes after the last test, on the way to
+  shutdown with the dock already unplugged: `pciehp` removing the dock's PCI
+  bridges (`reset_lock` against `pci_rescan_remove_lock`). The driver is not in
+  it. It also shows that lockdep was on until then.
 - `JT-RATE-001`: 100 changes, 0 xruns.
 - `JT-PM-002` really slept, 14.5 s of 15 s.
 - `JT-PM-001` passed but should not count as a sleep test: something woke the
