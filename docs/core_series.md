@@ -398,4 +398,23 @@ The desktop suspended the notebook by itself while the test was writing to NFS,
 and the suspend hung on that write with the network already down. The driver is
 in none of the blocked tasks.
 
+#### Raspberry Pi 4: 20,000 rate changes (night of 2026-12-13)
+
+First run of the core driver on ARM. Raspberry Pi 4 Model B, kernel
+`7.4.0-rc6-alsa-prod-rpi-v8`, series tip `53eda022487b`, module `fea2678f`.
+`arm64-prod/20261214T024701Z-functional`, `JT-RATE-003` with
+`iterations_per_run=5000`: all four rates in random order, 8.6 hours.
+
+**Pass: 20,000 of 20,000 changes with both streams running afterwards.**
+
+- No stall line, no xrun, no URB error; the driver logged nothing after probe.
+- Capture delivered every requested frame after every change, and its startup
+  time did not drift over the night (0.24 to 0.31 s).
+- The case does not measure the sample rate itself, because it records only 1 s
+  per change. The time each recording took rules out a mix-up with the
+  neighboring rate on any single change: 44.1/48 or 88.2/96 kHz would shift it
+  by at least 0.08 s, the largest deviation in that direction was 0.053 s.
+  `JT-RATE-001` in the functional suite is the case that measures it.
+- The change was always made by the capture stream.
+
 Not yet run: the injection module on the debug kernel, a usbfs reset.
