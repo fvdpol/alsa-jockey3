@@ -1722,26 +1722,24 @@ static int jockey3_pcm_close(struct snd_pcm_substream *substream)
  * zone has dropped urb_stream->lock and may freely take the stream lock, so the
  * stream lock -> urb_stream->lock order is never inverted.
  *
- * Return: 0 always; a timeout is logged but cannot usefully be reported.
+ * There is no timeout: going on while a callback is in its safe zone would be
+ * a use-after-free. The wait is short. Nothing in the safe zone sleeps or takes
+ * a mutex, such as the pcm->open_mutex the core holds when it calls this from
+ * snd_pcm_dev_disconnect(), though jockey3_stall_work() can be preempted there.
+ *
+ * Return: 0 always.
  */
 static int jockey3_pcm_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
 	struct jockey3_pcm_urb_stream *urb_stream =
 		jockey3_get_pcm_urb_stream(chip, substream->stream);
-	long remaining;
 
 	spin_lock_irq(&urb_stream->lock);
-	remaining = wait_event_lock_irq_timeout(urb_stream->drain_wait,
-						urb_stream->callbacks_active == 0,
-						urb_stream->lock,
-						msecs_to_jiffies(1000));
+	wait_event_lock_irq(urb_stream->drain_wait,
+			    urb_stream->callbacks_active == 0,
+			    urb_stream->lock);
 	spin_unlock_irq(&urb_stream->lock);
-
-	if (!remaining)
-		dev_err(&chip->intf0->dev,
-			"Timeout draining %s URB callbacks\n",
-			substream->stream == SNDRV_PCM_STREAM_PLAYBACK ? "playback" : "capture");
 
 	return 0;
 }
