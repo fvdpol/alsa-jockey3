@@ -142,19 +142,21 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * The lock hierarchy is::
  *
  *     rate_mutex                     process context only, outermost
- *       |- playback.lock             IRQ-safe leaf
- *       |- capture.lock              IRQ-safe leaf
- *       `- midi_lock                 IRQ-safe leaf
+ *       |- playback.lock             IRQ-safe
+ *       |- capture.lock              IRQ-safe
+ *       `- midi_lock                 IRQ-safe
  *
- * The three leaf spinlocks are never nested inside one another; anything that
- * needs more than one takes them in sequence, not nested. rate_mutex is never
- * taken from atomic context.
+ * The three spinlocks are never nested inside one another; anything that needs
+ * more than one takes them in sequence, not nested. They are the innermost
+ * locks of this driver, but not leaves: URBs are submitted under them, which
+ * takes locks of the host controller driver, and midi_lock is held across calls
+ * into the rawmidi core. rate_mutex is never taken from atomic context.
  *
  * rate_mutex covers the hardware rate and every stop and start of the URB
  * rings once the card is registered. jockey3_pcm_hw_params() takes the USB
  * device lock outside it, but only by polling for it; see there.
  *
- * jockey3_stall_work() takes the leaf spinlocks and the ALSA stream lock but
+ * jockey3_stall_work() takes the stream spinlocks and the ALSA stream lock but
  * never rate_mutex, which is what lets jockey3_stop_urbs() wait for it with
  * the mutex held.
  *
@@ -179,7 +181,7 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  *
  * The live N is not fixed: jockey3_pcm_hw_params() picks it per stream open,
  * per direction, as the largest power of two that fits the requested period
- * size, and stores it in struct jockey3_pcm_urb_stream's @n_shift/@n_pkts.
+ * size, and stores it in struct jockey3_pcm_urb_stream's @n_pkts.
  * These two values are only the *ceiling* on that choice, and the width the
  * URB transfer buffers are allocated at (JOCKEY3_*_XFER_SIZE) -- which is why
  * the ceiling has to be a compile-time constant. Two separate constants, not
@@ -216,7 +218,7 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * @bufs: transfer buffer for each URB, allocated at the maximum N; @n_pkts,
  *	not this width, governs how many bytes an URB actually transfers
  * @urbs_in_flight: number of submitted URBs; diagnostic, must reach 0 after a stop
- * @lock: protects the fields marked "@lock" below; IRQ-safe leaf
+ * @lock: protects the fields marked "@lock" below; IRQ-safe
  * @dma_off: byte offset into runtime->dma_area, i.e. the hardware pointer; @lock
  * @period_off: bytes accumulated towards the current period; @lock
  * @running: stream is triggered and its payload should be filled; @lock
@@ -246,12 +248,11 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  *	completion since the one before, or when @consec_errors reaches its
  *	limit. Cleared by a tick that finds one, and by jockey3_start_urbs().
  *	jockey3_pcm_prepare() and TRIGGER_START fail while it is set.
- * @n_shift: log2 of the Ploytec packets per URB ("N") the next resubmission
- *	will carry, in [0, 3]; @lock. Set by jockey3_pcm_hw_params() from the
+ * @n_pkts: Ploytec packets per URB ("N") the next resubmission will carry, a
+ *	power of two up to 8; @lock. Set by jockey3_pcm_hw_params() from the
  *	period size and reset to the default by jockey3_pcm_close(), so an idle
  *	direction never runs at a stale N. Each URB picks the value up at its
  *	next resubmission; see JOCKEY3_PLAYBACK_N.
- * @n_pkts: 1 << @n_shift, mirrored for loop bounds; @lock
  */
 struct jockey3_pcm_urb_stream {
 	struct snd_pcm_substream *substream;
@@ -259,7 +260,7 @@ struct jockey3_pcm_urb_stream {
 	struct urb *urbs[JOCKEY3_N_URBS];
 	unsigned char *bufs[JOCKEY3_N_URBS];
 	atomic_t urbs_in_flight;
-	spinlock_t lock;	/* protects this stream's state; IRQ-safe leaf */
+	spinlock_t lock;	/* protects this stream's state; IRQ-safe */
 	unsigned int dma_off;
 	unsigned int period_off;
 	bool running;
@@ -271,7 +272,6 @@ struct jockey3_pcm_urb_stream {
 	unsigned int completions;
 	unsigned int completions_seen;
 	bool stalled;
-	u8 n_shift;
 	u8 n_pkts;
 };
 
@@ -302,7 +302,7 @@ struct jockey3_pcm_urb_stream {
  * @midi_out_substream: open MIDI OUT substream, or NULL; @midi_lock
  * @midi_in_urb: the single MIDI IN URB; not anchored, killed directly
  * @midi_in_buf: transfer buffer for @midi_in_urb
- * @midi_lock: protects the MIDI fields; IRQ-safe leaf
+ * @midi_lock: protects the MIDI fields; IRQ-safe
  * @midi_out_acc: accumulator for the MIDI OUT rate limiter; @midi_lock
  * @midi_rate_divisor: current_rate / PLOYTEC_PLAYBACK_FRAMES; @midi_lock. See
  *	jockey3_set_current_rate().
@@ -331,7 +331,7 @@ struct jockey3_chip {
 	struct snd_rawmidi_substream *midi_out_substream;
 	struct urb *midi_in_urb;
 	unsigned char *midi_in_buf;
-	spinlock_t midi_lock;	/* protects the MIDI fields; IRQ-safe leaf */
+	spinlock_t midi_lock;	/* protects the MIDI fields; IRQ-safe */
 	unsigned int midi_out_acc;
 	unsigned int midi_rate_divisor;
 	struct ploytec_midi_running_status midi_state;
@@ -839,7 +839,7 @@ static void jockey3_capture_callback(struct urb *urb)
 		n_pkts = urb->actual_length / PLOYTEC_PKT_SIZE;
 		if (unlikely(n_pkts == 0)) {
 			dev_err_ratelimited(&chip->intf0->dev,
-					    "Capture URB too small: %d; required at least %d\n",
+					    "Capture URB too small: %u; required at least %d\n",
 					    urb->actual_length, PLOYTEC_PKT_SIZE);
 			data_valid = false;
 		} else if (unlikely(urb->actual_length % PLOYTEC_PKT_SIZE)) {
@@ -851,7 +851,7 @@ static void jockey3_capture_callback(struct urb *urb)
 			 * visible instead of silently discarded audio.
 			 */
 			dev_warn_once(&chip->intf0->dev,
-				      "Capture URB length %d not a multiple of %d, using %d packet(s)\n",
+				      "Capture URB length %u not a multiple of %d, using %d packet(s)\n",
 				      urb->actual_length, PLOYTEC_PKT_SIZE, n_pkts);
 		}
 	}
@@ -1161,8 +1161,6 @@ static void jockey3_midi_in_callback(struct urb *urb)
 		urb->actual_length = 0;
 		break;
 	case JOCKEY3_URB_OK:
-		scoped_guard(spinlock_irqsave, &chip->midi_lock)
-			chip->midi_consec_errors = 0;
 		break;
 	}
 
@@ -1186,6 +1184,9 @@ static void jockey3_midi_in_callback(struct urb *urb)
 
 	ret = 0;
 	scoped_guard(spinlock_irqsave, &chip->midi_lock) {
+		if (!urb->status)
+			chip->midi_consec_errors = 0;
+
 		/*
 		 * Deliver under midi_lock so the substream cannot be cleared by
 		 * jockey3_midi_in_close() while we are dereferencing it.
@@ -1563,6 +1564,8 @@ static int jockey3_set_rate(struct jockey3_chip *chip, unsigned int rate, bool c
  * bulk URB (a whole Ploytec frame group), never per sample, so userspace must
  * not assume a sample-accurate position.
  *
+ * SNDRV_PCM_INFO_JOINT_DUPLEX: both directions share the one hardware rate.
+ *
  * SNDRV_PCM_INFO_RESUME is deliberately absent: the device loses stream
  * synchronization across a suspend, so the ALSA core should return -ESTRPIPE
  * and have userspace re-prepare rather than issue TRIGGER_RESUME.
@@ -1571,6 +1574,7 @@ static int jockey3_set_rate(struct jockey3_chip *chip, unsigned int rate, bool c
 				 SNDRV_PCM_INFO_INTERLEAVED |	\
 				 SNDRV_PCM_INFO_BLOCK_TRANSFER |\
 				 SNDRV_PCM_INFO_BATCH |		\
+				 SNDRV_PCM_INFO_JOINT_DUPLEX |	\
 				 SNDRV_PCM_INFO_MMAP_VALID)
 
 #define JOCKEY3_PCM_RATES	(SNDRV_PCM_RATE_44100 |	\
@@ -1701,7 +1705,6 @@ static int jockey3_pcm_close(struct snd_pcm_substream *substream)
 		 * both unconditionally). Reset to the default here so an idle
 		 * direction always re-arms at a safe N.
 		 */
-		WRITE_ONCE(urb_stream->n_shift, ilog2(default_n));
 		WRITE_ONCE(urb_stream->n_pkts, default_n);
 	}
 
@@ -1772,9 +1775,9 @@ static int jockey3_pcm_prepare(struct snd_pcm_substream *substream)
  * snd_pcm_period_elapsed() -> snd_pcm_stop_xrun(), and blocking would then
  * stall the very rate change it is waiting on.
  *
- * Serialization against a concurrent rate change is provided by rate_mutex in
- * the sleepable callbacks instead; the ALSA state machine guarantees .prepare
- * runs before TRIGGER_START and after every XRUN.
+ * It does not need to: a stream that can be started holds a claim on the rate
+ * from its hw_params(), and jockey3_pcm_apply_params() changes no rate while the
+ * other direction holds one.
  *
  * Lock order here is snd_pcm_stream_lock -> urb_stream->lock, which is why the
  * URB callbacks drop urb_stream->lock before calling snd_pcm_period_elapsed().
@@ -1882,15 +1885,13 @@ static void jockey3_pcm_set_n(struct jockey3_chip *chip, struct snd_pcm_substrea
 		PLOYTEC_CAPTURE_FRAMES * PLOYTEC_CAPTURE_PCM_FRAME_SIZE;
 	unsigned int max_n = is_playback ? JOCKEY3_PLAYBACK_N : JOCKEY3_CAPTURE_N;
 	unsigned int n = max(period_bytes / pkt_bytes, 1U);
-	u8 n_shift = clamp_t(u8, ilog2(n), 0, ilog2(max_n));
 
-	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
-		WRITE_ONCE(urb_stream->n_shift, n_shift);
-		WRITE_ONCE(urb_stream->n_pkts, 1 << n_shift);
-	}
+	n = min(rounddown_pow_of_two(n), max_n);
+	scoped_guard(spinlock_irqsave, &urb_stream->lock)
+		WRITE_ONCE(urb_stream->n_pkts, n);
 
 	dev_dbg(&chip->intf0->dev, "hw_params: %s using %u packet(s)/URB (period_bytes=%u)\n",
-		is_playback ? "playback" : "capture", 1U << n_shift, period_bytes);
+		is_playback ? "playback" : "capture", n, period_bytes);
 }
 
 /**
@@ -2182,11 +2183,15 @@ static int jockey3_initialize(struct jockey3_chip *chip, int model)
 		return ret;
 	}
 
-	// see ploytec_get_firmware() for the packing of buf[0..2] into fw_version
-	dev_info(&chip->intf0->dev, CARD_NAME " %s Firmware 0x%02x v%d.%d.%d\n",
-		 jockey3_model_name(model),
-		 (fw_version >> 16) & 0xFF, (fw_version >> 8) & 0xFF,
-		 (fw_version >> 4) & 0x0F, fw_version & 0x0F);
+	/*
+	 * See ploytec_get_firmware() for the packing. 0 if the device refused the
+	 * request, which is not fatal and has been logged.
+	 */
+	if (fw_version)
+		dev_info(&chip->intf0->dev, CARD_NAME " %s Firmware 0x%02x v%d.%d.%d\n",
+			 jockey3_model_name(model),
+			 (fw_version >> 16) & 0xFF, (fw_version >> 8) & 0xFF,
+			 (fw_version >> 4) & 0x0F, fw_version & 0x0F);
 
 	rate = 44100;	// default sample rate at power-on
 	scoped_guard(mutex, &chip->rate_mutex)
@@ -2552,9 +2557,7 @@ static int jockey3_probe(struct usb_interface *intf, const struct usb_device_id 
 	 * (jockey3_pcm_set_n()); matches the width the URB buffers below are
 	 * actually allocated at, and jockey3_init_out_buf() primes.
 	 */
-	chip->playback.n_shift = ilog2(JOCKEY3_PLAYBACK_N);
 	chip->playback.n_pkts = JOCKEY3_PLAYBACK_N;
-	chip->capture.n_shift = ilog2(JOCKEY3_CAPTURE_N);
 	chip->capture.n_pkts = JOCKEY3_CAPTURE_N;
 	INIT_DELAYED_WORK(&chip->stall_work, jockey3_stall_work);
 
