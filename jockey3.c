@@ -93,7 +93,7 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * copied to) an ALSA buffer.
  *
  * A sample-rate change requires tearing the URBs down, reprogramming the
- * device over EP0, and starting them again; see jockey3_pcm_change_rate().
+ * device over EP0, and starting them again; see jockey3_pcm_apply_params().
  *
  * For the same reason a direction that stops completing URBs is a fault
  * whenever it happens. jockey3_stall_work() looks for that once a second and
@@ -222,7 +222,7 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  * @running: stream is triggered and its payload should be filled; @lock
  * @rate_committed: this direction has had a rate accepted by
  *	jockey3_pcm_hw_params() and not yet released by jockey3_pcm_hw_free();
- *	@lock. See jockey3_rate_committed_streams() for why the rate interlock
+ *	@lock. See jockey3_peer_holds_rate() for why the rate interlock
  *	keys off this rather than off @running or off @substream.
  * @callbacks_active: number of URB completions currently inside the "safe zone"
  *	where they may still touch @substream or runtime->dma_area; @lock. The
@@ -439,21 +439,20 @@ static void jockey3_set_rate_committed(struct jockey3_chip *chip, const int dire
 }
 
 /*
- * How many directions currently hold the hardware rate, i.e. have had a rate
- * accepted by jockey3_pcm_hw_params() and not yet released by
+ * Whether the direction other than @direction holds the hardware rate, i.e. has
+ * had a rate accepted by jockey3_pcm_hw_params() and not yet released it by
  * jockey3_pcm_hw_free(). The device has a single rate for both directions, so
  * this is what the open-time constraint and the hw_params interlock key off.
  *
- * Deliberately not a count of *running* streams: .trigger is what sets
+ * Deliberately not whether that stream is *running*: .trigger is what sets
  * @running, so a stream that is open, has its rate fixed and is merely waiting
- * to be started would not be counted, and the other direction could reprogram
- * the hardware underneath it -- it would then play or record at the wrong
- * speed.
+ * to be started would not count, and this direction could reprogram the
+ * hardware underneath it -- it would then play or record at the wrong speed.
  *
- * Equally deliberately not a count of *open* streams: a full-duplex
- * application opens both directions before calling hw_params on either, and
- * counting opens would pin the second one to whatever rate the device happens
- * to be sitting at, refusing an otherwise legal rate change.
+ * Equally deliberately not whether it is *open*: a full-duplex application
+ * opens both directions before calling hw_params on either, and counting opens
+ * would pin the second one to whatever rate the device happens to be sitting
+ * at, refusing an otherwise legal rate change.
  *
  * One consequence is worth knowing: the constraint jockey3_pcm_open() applies
  * is permanent for that substream's runtime, while a commitment is not, so a
@@ -461,21 +460,13 @@ static void jockey3_set_rate_committed(struct jockey3_chip *chip, const int dire
  * even after that direction closes. That is inherent to a device with a single
  * rate for both directions, and is the safe side of the trade.
  */
-static int jockey3_rate_committed_streams(struct jockey3_chip *chip)
+static bool jockey3_peer_holds_rate(struct jockey3_chip *chip, const int direction)
 {
-	int committed = 0;
+	struct jockey3_pcm_urb_stream *peer = direction == SNDRV_PCM_STREAM_PLAYBACK ?
+					      &chip->capture : &chip->playback;
 
-	scoped_guard(spinlock_irqsave, &chip->capture.lock) {
-		if (chip->capture.rate_committed)
-			committed++;
-	}
-
-	scoped_guard(spinlock_irqsave, &chip->playback.lock) {
-		if (chip->playback.rate_committed)
-			committed++;
-	}
-
-	return committed;
+	guard(spinlock_irqsave)(&peer->lock);
+	return peer->rate_committed;
 }
 
 static bool jockey3_process_out_packet(struct jockey3_chip *chip, u8 *urb_buf)
@@ -1636,7 +1627,7 @@ static int jockey3_pcm_open(struct snd_pcm_substream *substream)
 		if (jockey3_is_disconnected(chip))
 			return -ENODEV;
 
-		if (jockey3_rate_committed_streams(chip) > 0) {
+		if (jockey3_peer_holds_rate(chip, substream->stream)) {
 			/* Force the new stream to match the existing hardware rate */
 			ret = snd_pcm_hw_constraint_single(runtime,
 							   SNDRV_PCM_HW_PARAM_RATE,
@@ -1876,13 +1867,13 @@ static void jockey3_pcm_set_n(struct jockey3_chip *chip, struct snd_pcm_substrea
 }
 
 /**
- * jockey3_pcm_change_rate() - reprogram the hardware rate for hw_params()
+ * jockey3_pcm_apply_params() - bring the hardware to what hw_params() asks for
  * @chip: driver state
- * @substream: the substream asking for the rate
- * @rate: the requested rate in Hz
+ * @substream: the substream hw_params was called for
+ * @hw_params: the negotiated parameters
  *
- * Stops the URBs, programs the rate and starts them again, unless the hardware
- * is at @rate already. Nothing here waits for the streams to come back: a ring
+ * Sets this direction's packets per URB. Then stops the URBs, programs the rate
+ * and starts them again, unless the hardware runs at that rate already. Nothing here waits for the streams to come back: a ring
  * that stays silent afterwards is reported by jockey3_stall_work().
  *
  * Call with the USB device lock held; see the call site for why.
@@ -1891,10 +1882,11 @@ static void jockey3_pcm_set_n(struct jockey3_chip *chip, struct snd_pcm_substrea
  * direction holds a different rate, %-ENODEV if the device is gone, or the
  * error from programming the rate or from restarting the URBs.
  */
-static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
-				   struct snd_pcm_substream *substream,
-				   unsigned int rate)
+static int jockey3_pcm_apply_params(struct jockey3_chip *chip,
+				    struct snd_pcm_substream *substream,
+				    struct snd_pcm_hw_params *hw_params)
 {
+	unsigned int rate = params_rate(hw_params);
 	int ret;
 
 	/* Held across the whole stop/set-rate/start sequence; see DOC: Locking */
@@ -1904,33 +1896,31 @@ static int jockey3_pcm_change_rate(struct jockey3_chip *chip,
 		return -ENODEV;
 
 	/*
-	 * Drop this direction's own claim on the rate before counting:
-	 * an application is free to hw_free and run hw_params again at
-	 * a different rate, and its previous commitment must not be
-	 * what blocks it. Cleared inside rate_mutex, so the other
-	 * direction cannot observe the gap and reprogram the hardware.
+	 * The other direction already holds the rate. The ALSA core
+	 * should have enforced the constraint from jockey3_pcm_open(),
+	 * so this is a backstop -- but it is also the only check that
+	 * covers a stream which opened while the device was idle and
+	 * only now asks for a rate the other direction has since fixed.
+	 *
+	 * This direction's own claim does not count: an application may run
+	 * hw_params again at a different rate.
 	 */
-	jockey3_set_rate_committed(chip, substream->stream, false);
+	if (chip->current_rate != rate &&
+	    jockey3_peer_holds_rate(chip, substream->stream)) {
+		dev_dbg(&chip->intf0->dev,
+			"Cannot change rate to %u while the other stream holds %u\n",
+			rate, chip->current_rate);
+		return -EBUSY;
+	}
+
+	/* Independent of rate and of whether it changes */
+	jockey3_pcm_set_n(chip, substream, hw_params);
 
 	if (chip->current_rate == rate) {
 		dev_dbg(&chip->intf0->dev, "Rate already set to %u, skipping change\n",
 			rate);
 		jockey3_set_rate_committed(chip, substream->stream, true);
 		return 0;
-	}
-
-	/*
-	 * The other direction already holds the rate. The ALSA core
-	 * should have enforced the constraint from jockey3_pcm_open(),
-	 * so this is a backstop -- but it is also the only check that
-	 * covers a stream which opened while the device was idle and
-	 * only now asks for a rate the other direction has since fixed.
-	 */
-	if (jockey3_rate_committed_streams(chip) > 0) {
-		dev_dbg(&chip->intf0->dev,
-			"Cannot change rate to %u while the other stream holds %u\n",
-			rate, chip->current_rate);
-		return -EBUSY;
 	}
 
 	jockey3_stop_urbs(chip);
@@ -1962,17 +1952,12 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *hw_params)
 {
 	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
-	unsigned int rate = params_rate(hw_params);
 	int ret;
 
-	dev_dbg(&chip->intf0->dev, "PCM hw_params rate %u, rate_committed_streams %d\n",
-		rate, jockey3_rate_committed_streams(chip));
+	dev_dbg(&chip->intf0->dev, "PCM hw_params rate %u\n", params_rate(hw_params));
 
 	if (jockey3_is_disconnected(chip))
 		return -ENODEV;
-
-	/* Independent of rate and of whether it changes; see jockey3_pcm_set_n() */
-	jockey3_pcm_set_n(chip, substream, hw_params);
 
 	/*
 	 * Programming a rate calls usb_set_interface(), which the USB core
@@ -2000,7 +1985,7 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 		return ret == -EINTR ? -ENODEV : ret;
 	}
 
-	ret = jockey3_pcm_change_rate(chip, substream, rate);
+	ret = jockey3_pcm_apply_params(chip, substream, hw_params);
 	usb_unlock_device(chip->dev);
 	return ret;
 }
