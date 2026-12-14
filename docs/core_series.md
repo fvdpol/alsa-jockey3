@@ -359,8 +359,8 @@ right after boot, before the driver is loaded.
 | `20261213T220110Z-functional` | `JT-PROBE-001` x5, `JT-PROBE-002` (50 bind cycles) | in the first replug of `JT-PROBE-003`; the runner stopped there |
 | `20261213T230407Z-functional` | module load and first probe | 0.2 s into the suspend of `JT-PM-002`, in the USB hub suspend code |
 
-So suspend, unplug and replug still have no lockdep coverage on the notebook. A
-full run there needs a kernel with a larger `CONFIG_LOCKDEP_BITS`.
+Neither run covered suspend, unplug or replug. That needed a kernel with larger
+tables, see the next section.
 
 The suspend in the second run was aborted: the xHCI controller returned -16
 and the machine never slept. The Jockey was reset on resume without any driver
@@ -368,5 +368,30 @@ message, but the suspend result to rely on is the one in
 `20261213T205732Z-functional`, which slept about 15 s. Unplug and replug in
 the second run were clean.
 
-Not yet run: the injection module on the debug kernel, a usbfs reset, the
-manual cases with lockdep active.
+#### Full run with lockdep (2026-12-13 evening, local time)
+
+`x86_64-debug/20261214T003131Z-functional`, the same module `e4ffaeb9`, debug
+kernel `#8`: same source and config as before except for lockdep tables four
+times as large. Booted with `acpiphp.disable=1`.
+
+**29 pass, 6 skip, 0 fail, and lockdep was still on after the last manual case**
+(35942 of 131072 dependencies used) without a report. So this run covers the
+driver's locking on 7.4.0-rc6 for every case in the profile that can run here,
+including unplug, replug and suspend during playback.
+
+- No stall line in the runner's log, which ends before the manual cases. The
+  kernel's taint flags after the manual cases show no KASAN report and no
+  `WARN`.
+- `JT-RATE-001`: 100 changes, 0 xruns.
+- `JT-PM-002` really slept, 14.5 s of 15 s.
+- `JT-PM-001` passed but should not count as a sleep test: something woke the
+  machine after 0.5 s. The case missed it because the resume was slow; it now
+  measures the real sleep time. The driver did go through a complete suspend
+  and resume.
+
+The run before it, `20261213T233537Z-functional`, was cut off in `JT-RATE-001`.
+The desktop suspended the notebook by itself while the test was writing to NFS,
+and the suspend hung on that write with the network already down. The driver is
+in none of the blocked tasks.
+
+Not yet run: the injection module on the debug kernel, a usbfs reset.
