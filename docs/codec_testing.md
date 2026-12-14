@@ -363,6 +363,23 @@ short wait — and on a Raspberry Pi 1B it is a very long one.
 architectures; the tool says so when you use `--run-under`. Benchmark numbers
 must come from native runs on real hardware.
 
+### Inside the kernel
+
+`codecbench.py` runs in user space, where the compiler gets other options than
+kbuild gives it. `tests/codec/kbench/` is a module that times the same codec
+source as the kernel compiles it, to check whether the user-space numbers hold:
+
+```sh
+tests/codec/kbench/build_kbench.sh arm64-prod armhf-prod    # on the build host
+sudo insmod jockey3_codec_kbench.ko && sudo rmmod jockey3_codec_kbench
+sudo dmesg | grep kbench                                    # on the target
+```
+
+It compares the codec the target ships with the portable reference, with the
+source in the cache and out of it. The second is what the decoder sees in the
+driver, because captured data arrives by DMA. It is a test tool only: it is not
+part of the driver, and its results from a virtual machine mean nothing.
+
 ### Merging results
 
 ```sh
