@@ -144,7 +144,8 @@ Kconfig
     the architecture-optimized one. The optimized codec is the default and is
     what should normally be used; the reference implementation is much slower,
     and exists as a readable definition of the wire format and as a fallback.
-    This option depends on ``CONFIG_EXPERT``.
+    This option depends on ``CONFIG_EXPERT``, and is not available with
+    ``CONFIG_COMPILE_TEST``.
 
 ``CONFIG_SND_USB_JOCKEY3_CODEC_KUNIT_TEST``
     Build the KUnit tests for the sample codec. Because the codec functions
@@ -184,9 +185,7 @@ byte order all matter::
     tools/testing/kunit/kunit.py run --kunitconfig=sound/usb/jockey3 \
         --arch=arm --cross_compile=arm-linux-gnueabihf-
 
-s390 is worth a run as the only readily available big-endian target, and needs
-``--kconfig_add CONFIG_PCI=y``: on s390 ``HAS_IOMEM`` is ``def_bool PCI``, so
-without it there is no sound subsystem to build against.
+s390 is worth a run as the only readily available big-endian target.
 
 The suite has been run on um, i386, arm, arm64, riscv and s390.
 
@@ -194,6 +193,7 @@ Only one of the three codec variants is compiled into any given build, so the
 portable reference deserves a run of its own::
 
     tools/testing/kunit/kunit.py run --kunitconfig=sound/usb/jockey3 \
+        --arch=x86_64 \
         --kconfig_add CONFIG_EXPERT=y \
         --kconfig_add CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC=y
 
