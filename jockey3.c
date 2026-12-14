@@ -1904,8 +1904,9 @@ static void jockey3_pcm_set_n(struct jockey3_chip *chip, struct snd_pcm_substrea
  * @hw_params: the negotiated parameters
  *
  * Sets this direction's packets per URB. Then stops the URBs, programs the rate
- * and starts them again, unless the hardware runs at that rate already. Nothing here waits for the streams to come back: a ring
- * that stays silent afterwards is reported by jockey3_stall_work().
+ * and starts them again, unless the hardware runs at that rate already. Nothing
+ * here waits for the streams to come back: a ring that stays silent afterwards
+ * is reported by jockey3_stall_work().
  *
  * Call with the USB device lock held; see the call site for why.
  *
