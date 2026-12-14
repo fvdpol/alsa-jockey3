@@ -417,4 +417,20 @@ First run of the core driver on ARM. Raspberry Pi 4 Model B, kernel
   `JT-RATE-001` in the functional suite is the case that measures it.
 - The change was always made by the capture stream.
 
+#### Raspberry Pi 4: functional suite (2026-12-14)
+
+`arm64-prod/20261214T160417Z-functional`, same kernel, module and boot as the
+endurance run. Production config only, so no KASAN and no lockdep here. The
+kernel log including the manual cases is in `dmesg-manual.txt`.
+
+**27 pass, 7 skip, 1 fail, and the fail is not the driver's:** `JT-MIDI-001` saw
+4 of the 5 button presses it wants because the operator was late at the device.
+MIDI input worked.
+
+- No stall line, no kernel warning, 0 xruns in `JT-RATE-001`.
+- `JT-RATE-001`: 100 changes, the measured rate within 0.1% on both streams.
+- Unplug during playback and replug: clean, the card came back.
+- Skipped: suspend (2 cases, disabled on this target), the build cases and KUnit
+  (this is not a build host).
+
 Not yet run: the injection module on the debug kernel, a usbfs reset.
