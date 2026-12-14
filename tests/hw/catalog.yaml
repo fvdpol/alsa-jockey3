@@ -2089,7 +2089,7 @@ cases:
     params:
       sleep_seconds: 10
       settle_seconds: 5
-    metrics: [cycle_s, resume_ms]
+    metrics: [cycle_s, slept_s, resume_ms]
     pass: >
       The system suspends, stays down until the alarm and resumes, and the
       device is usable afterwards without reloading the driver.
@@ -2099,7 +2099,8 @@ cases:
       Keep off the keyboard and mouse from the prompt until the machine is
       back. Input can abort the suspend or wake the machine early, and both
       fail the case. Seen 2026-12-13 on a docked Latitude 5540; a run with
-      hands off slept the full time.
+      hands off slept the full time. slept_s is the time really spent
+      suspended, so a slow resume cannot hide an early wake.
 
       This case reliably surfaces four unclassified lines, and they are
       expected to keep appearing until somebody resolves them:

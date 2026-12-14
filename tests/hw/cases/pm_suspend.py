@@ -29,8 +29,21 @@ sys.path.insert(0, os.path.normpath(
 from lib.case import Case          # noqa: E402
 from lib import alsa, priv         # noqa: E402
 
-# The RTC alarm has a resolution of one second.
-ALARM_TOLERANCE_S = 1
+# The time until the alarm also covers going down, which takes up to about
+# three seconds on a debug kernel, so the machine sleeps less than it was asked
+# to. A wake by anything but the alarm leaves far less than this.
+MIN_SLEPT_FRACTION = 0.5
+
+
+def asleep_s():
+    """Seconds this boot has spent suspended.
+
+    CLOCK_MONOTONIC stops during suspend and CLOCK_BOOTTIME does not. Wall time
+    around the call cannot tell an early wake from a full sleep, because a slow
+    resume makes up for the missing sleep.
+    """
+    return (time.clock_gettime(time.CLOCK_BOOTTIME)
+            - time.clock_gettime(time.CLOCK_MONOTONIC))
 
 
 def main():
@@ -49,9 +62,11 @@ def main():
                "until the machine is back")
     time.sleep(settle_s)
 
+    asleep_before = asleep_s()
     t0 = time.time()
     rc, _out, err = priv.rtcwake_mem(sleep_s)
     elapsed = time.time() - t0
+    slept = asleep_s() - asleep_before
 
     if rc == 124:
         c.fail(f"machine did not resume within {sleep_s + 180}s")
@@ -61,11 +76,12 @@ def main():
         c.done()
 
     c.metric("cycle_s", round(elapsed, 1))
+    c.metric("slept_s", round(slept, 1))
 
-    woke_early = elapsed < sleep_s - ALARM_TOLERANCE_S
+    woke_early = slept < sleep_s * MIN_SLEPT_FRACTION
     if woke_early:
-        c.fail(f"machine was back after {elapsed:.1f}s of a {sleep_s}s sleep: "
-               "something other than the alarm woke it (keyboard or mouse?)")
+        c.fail(f"machine slept {slept:.1f}s of {sleep_s}s: something other "
+               "than the alarm woke it (keyboard or mouse?)")
 
     # rtcwake returns as soon as the kernel is back; give USB re-enumeration
     # a moment before deciding the card is gone.
