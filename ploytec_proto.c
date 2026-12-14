@@ -277,9 +277,8 @@ int ploytec_get_rate(struct usb_interface *intf, u16 index, u32 *rate)
  * windows in which the vendor host sends nothing at all -- it is waiting, not
  * polling. See re/usb/init_timing_comparison.md.
  *
- * Return: 0 on success (including when the post-write rate verification
- * detects a mismatch, which is only logged), negative errno if a control
- * transfer fails.
+ * Return: 0 on success, %-EIO if the device reads back another rate than it was
+ * given, or the error of the control transfer that failed.
  */
 int ploytec_set_rate(struct usb_interface *intf, u32 rate, bool cold_init)
 {
@@ -333,13 +332,15 @@ int ploytec_set_rate(struct usb_interface *intf, u32 rate, bool cold_init)
 		}
 	}
 
-	if (ploytec_get_rate(intf, PLOYTEC_RATE_IDX_PCM_IN, &current_hw_rate) == 0) {
-		if (current_hw_rate != rate)
-			dev_warn(&intf->dev, "Rate mismatch! Requested %u Hz, Hardware at %u Hz\n",
-				 rate, current_hw_rate);
-		else
-			dev_dbg(&intf->dev, "Rate verified as %u Hz\n", current_hw_rate);
+	ret = ploytec_get_rate(intf, PLOYTEC_RATE_IDX_PCM_IN, &current_hw_rate);
+	if (ret < 0)
+		return ret;
+	if (current_hw_rate != rate) {
+		dev_err(&intf->dev, "Rate mismatch! Requested %u Hz, Hardware at %u Hz\n",
+			rate, current_hw_rate);
+		return -EIO;
 	}
+	dev_dbg(&intf->dev, "Rate verified as %u Hz\n", current_hw_rate);
 
 	/*
 	 * Every vendor sequence goes quiet between verifying the rate and

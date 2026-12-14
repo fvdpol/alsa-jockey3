@@ -288,7 +288,11 @@ struct jockey3_pcm_urb_stream {
  * @rate_mutex: serializes sample-rate changes and the URB stop/start that goes
  *	with them; process context only, outermost lock
  * @flags: JOCKEY3_FLAG_* bits, atomic bitops
- * @current_rate: sample rate the hardware is programmed to; @rate_mutex
+ * @current_rate: sample rate the hardware is programmed to, or is to be
+ *	programmed to while @rate_valid is clear; @rate_mutex
+ * @rate_valid: the hardware was programmed to @current_rate and the URBs were
+ *	started after it, with no error in either; @rate_mutex. While clear, the
+ *	next jockey3_pcm_hw_params() programs the rate even if it matches.
  * @dev_idx: card slot held in jockey3_devices_used
  * @stall_work: checks once a second that both directions complete URBs; see
  *	jockey3_stall_work(). Scheduled by jockey3_start_urbs() and cancelled by
@@ -317,6 +321,7 @@ struct jockey3_chip {
 	struct mutex rate_mutex;	/* serializes rate changes; outermost lock */
 	unsigned long flags;
 	unsigned int current_rate;
+	bool rate_valid;
 	unsigned int dev_idx;
 	struct delayed_work stall_work;
 
@@ -1916,13 +1921,14 @@ static int jockey3_pcm_apply_params(struct jockey3_chip *chip,
 	/* Independent of rate and of whether it changes */
 	jockey3_pcm_set_n(chip, substream, hw_params);
 
-	if (chip->current_rate == rate) {
+	if (chip->current_rate == rate && chip->rate_valid) {
 		dev_dbg(&chip->intf0->dev, "Rate already set to %u, skipping change\n",
 			rate);
 		jockey3_set_rate_committed(chip, substream->stream, true);
 		return 0;
 	}
 
+	chip->rate_valid = false;
 	jockey3_stop_urbs(chip);
 
 	ret = jockey3_set_rate(chip, rate, false);
@@ -1943,9 +1949,14 @@ static int jockey3_pcm_apply_params(struct jockey3_chip *chip,
 	}
 
 	jockey3_set_current_rate(chip, rate);
-	jockey3_set_rate_committed(chip, substream->stream, true);
 
-	return jockey3_start_urbs(chip);
+	ret = jockey3_start_urbs(chip);
+	if (ret < 0)
+		return ret;
+
+	chip->rate_valid = true;
+	jockey3_set_rate_committed(chip, substream->stream, true);
+	return 0;
 }
 
 static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
@@ -2173,6 +2184,8 @@ static int jockey3_initialize(struct jockey3_chip *chip, int model)
 			ret);
 		return ret;
 	}
+	scoped_guard(mutex, &chip->rate_mutex)
+		chip->rate_valid = true;
 
 	dev_dbg(&chip->intf0->dev, "Initialization complete.\n");
 
@@ -2665,6 +2678,9 @@ static void jockey3_disconnect(struct usb_interface *intf)
  * device that stayed silent. A device that did not come back at all is
  * NOTATTACHED and on its way to jockey3_disconnect(), so it gets nothing.
  *
+ * A failure leaves @rate_valid clear, so the next jockey3_pcm_hw_params()
+ * programs the device again.
+ *
  * Return: the first error, or 0.
  */
 static int jockey3_bring_up(struct jockey3_chip *chip, bool init)
@@ -2673,6 +2689,8 @@ static int jockey3_bring_up(struct jockey3_chip *chip, bool init)
 	int err;
 
 	lockdep_assert_held(&chip->rate_mutex);
+
+	chip->rate_valid = false;
 
 	if (chip->dev->state == USB_STATE_NOTATTACHED)
 		return -ENODEV;
@@ -2685,7 +2703,11 @@ static int jockey3_bring_up(struct jockey3_chip *chip, bool init)
 		ret = jockey3_set_rate(chip, chip->current_rate, true);
 
 	err = jockey3_start_urbs(chip);
-	return ret ?: err;
+	if (!ret)
+		ret = err;
+
+	chip->rate_valid = !ret;
+	return ret;
 }
 
 static int jockey3_suspend(struct usb_interface *intf, pm_message_t message)
