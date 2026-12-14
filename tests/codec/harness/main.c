@@ -652,6 +652,13 @@ static int cmp_double(const void *a, const void *b)
  */
 #define BENCH_RING 1024
 
+/*
+ * Start every buffer on a cache line, as the driver's kmalloc()ed URB buffers
+ * do. Left to the linker, the position changed with every build, and on a
+ * Raspberry Pi 1 that alone moved the decoder between 690 and 870 ns/frame.
+ */
+#define BENCH_ALIGNED __attribute__((aligned(64)))
+
 struct bench_result {
 	double ns_per_call;
 	double rsd_percent;
@@ -735,10 +742,10 @@ static struct bench_result bench_fn(ploytec_encode_fn fn, u8 *dst,
 
 static void run_benchmark(const struct bench_opts *opts, const char *only)
 {
-	static u8 enc_ring[BENCH_RING * ENC_BATCH * ENC_PCM];
-	static u8 dec_ring[BENCH_RING * DEC_BATCH * DEC_WIRE];
-	static u8 enc_dst[ENC_BATCH * ENC_WIRE];
-	static u8 dec_dst[DEC_BATCH * DEC_PCM];
+	static u8 enc_ring[BENCH_RING * ENC_BATCH * ENC_PCM] BENCH_ALIGNED;
+	static u8 dec_ring[BENCH_RING * DEC_BATCH * DEC_WIRE] BENCH_ALIGNED;
+	static u8 enc_dst[ENC_BATCH * ENC_WIRE] BENCH_ALIGNED;
+	static u8 dec_dst[DEC_BATCH * DEC_PCM] BENCH_ALIGNED;
 	struct rng rng;
 	int counted = 0;
 
