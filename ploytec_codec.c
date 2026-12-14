@@ -238,25 +238,25 @@ static inline void ploytec_decode_s24_3le(u8 *dest, const u8 *src)
  * -------------------------------------------------------------------------
  * Compared to the reference implementation, testing of these optimized
  * versions showed a significant improvement, justifying the added complexity
- * from these optimizations. Table shows the relative speed-up and the time
+ * from these optimizations. The table shows the speed-up and the time in ns
  * for encoding (4ch) or decoding (6ch) a sample frame on the validation
- * hardware, measured through the batch API at the batch sizes the driver
- * actually uses (10 frames per encode call, 8 per decode):
+ * hardware, measured inside the kernel through the batch API, at the batch
+ * sizes the driver uses (10 frames per encode call, 8 per decode):
  *
- * Architecture	Bit	Encode	Decode		Encode Time	Decode Time
- *   i386	32	 6.2x	 5.4x		  8.3 ns	 20.7 ns
- *   x86_64	64	11.0x	 7.8x		  3.7 ns	 11.9 ns
- *   armhf	32	 3.3x	 4.8x		358.2 ns	762.7 ns
- *   arm64	64	 6.9x	 6.1x		 13.6 ns	 35.5 ns
+ *                      Encode                      Decode
+ *   Arch    Bit  speed-up  cached  memory   speed-up  cached  memory
+ *   i386     32      5.0x    10.0    10.1       5.6x    19.2    19.6
+ *   x86_64   64     10.0x     1.8     1.9      10.6x     4.0     4.2
+ *   armhf    32      5.6x   164.6   240.2       7.0x   367.3   473.8
+ *   arm64    64      6.7x    13.9    16.9       4.4x    48.4    58.8
  *
- * i386 and x86_64 on a Core i5-6500, arm64 on a Raspberry Pi 4B, armhf on a
- * Raspberry Pi 1B+ (ARMv6). Speed-up is against this same build's portable
- * reference codec on the same machine, so it is comparable across rows; the
- * absolute times are not.
+ * "cached" has the source in the L1 cache, "memory" outside the L1 and L2
+ * caches. The decoder sees the latter, as captured data comes in by DMA. The
+ * speed-up is against the portable reference codec on the same machine, with
+ * a cached source, so it is comparable across rows; the times are not.
  *
- * The 64-bit variants gain more than the 32-bit ones because the transpose
- * works in register-width chunks: a 64-bit word carries twice the bit-plane
- * of a 32-bit one, so the same frame needs half the operations.
+ * i386 on a Core i5-6500, x86_64 on a Core i7-1370P, armhf on a Raspberry
+ * Pi 1B+ (ARMv6), arm64 on a Raspberry Pi 4B.
  */
 
 /*
