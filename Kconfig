@@ -19,7 +19,7 @@ config SND_USB_JOCKEY3
 config SND_USB_JOCKEY3_REFERENCE_CODEC
 	bool "Use portable reference codec implementation"
 	depends on SND_USB_JOCKEY3
-	depends on EXPERT
+	depends on EXPERT && !COMPILE_TEST
 	help
 	  The Jockey 3 driver normally uses an architecture-optimized
 	  bit-packing codec (separate 32-bit and 64-bit variants) to convert
