@@ -242,9 +242,10 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  *	compared with @completions_seen.
  * @completions_seen: @completions at the last jockey3_stall_work() tick, or at
  *	the last jockey3_start_urbs(); @lock
- * @stalled: the last tick found no completion since the one before; @lock.
- *	Cleared by a tick that finds one, and by jockey3_start_urbs().
- *	jockey3_pcm_prepare() fails while it is set.
+ * @stalled: no data is moving; @lock. Set when the last tick found no
+ *	completion since the one before, or when @consec_errors reaches its
+ *	limit. Cleared by a tick that finds one, and by jockey3_start_urbs().
+ *	jockey3_pcm_prepare() and TRIGGER_START fail while it is set.
  * @n_shift: log2 of the Ploytec packets per URB ("N") the next resubmission
  *	will carry, in [0, 3]; @lock. Set by jockey3_pcm_hw_params() from the
  *	period size and reset to the default by jockey3_pcm_close(), so an idle
@@ -741,6 +742,12 @@ static bool jockey3_urb_error_give_up(struct jockey3_chip *chip,
 		 * JOCKEY3_N_URBS completions arrive together.
 		 */
 		crossed_limit = errors == JOCKEY3_MAX_URB_ERRORS;
+		/*
+		 * Here rather than at the next jockey3_stall_work() tick, so
+		 * that no stream starts after the xrun reported below.
+		 */
+		if (crossed_limit)
+			urb_stream->stalled = true;
 	}
 
 	/*
@@ -1205,28 +1212,29 @@ static void jockey3_midi_in_callback(struct urb *urb)
  * URBs.
  *
  * The stall is logged once and a running substream gets an xrun.
- * jockey3_pcm_prepare() then fails for as long as the stall lasts, because
- * nothing in the driver brings the device back and a stream must not be
- * started into it.
+ * jockey3_pcm_prepare() and TRIGGER_START then fail for as long as the stall
+ * lasts, because nothing in the driver brings the device back and a stream
+ * must not be started into it.
  *
- * A direction that gave up after JOCKEY3_MAX_URB_ERRORS is marked stalled as
- * well, but jockey3_urb_error_give_up() has logged and reported that already.
- * It is also what an unplug looks like until the hub notices it.
+ * A direction that gave up after JOCKEY3_MAX_URB_ERRORS stays stalled whatever
+ * the completions say. jockey3_urb_error_give_up() has marked, logged and
+ * reported that already, so it is no transition here. It is also what an
+ * unplug looks like until the hub notices it.
  */
 static void jockey3_stall_check(struct jockey3_chip *chip,
 				struct jockey3_pcm_urb_stream *urb_stream, const char *type)
 {
-	bool stalled, was_stalled, gave_up;
+	bool stalled, was_stalled;
 
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
-		gave_up = urb_stream->consec_errors >= JOCKEY3_MAX_URB_ERRORS;
 		was_stalled = urb_stream->stalled;
-		stalled = urb_stream->completions == urb_stream->completions_seen;
+		stalled = urb_stream->completions == urb_stream->completions_seen ||
+			  urb_stream->consec_errors >= JOCKEY3_MAX_URB_ERRORS;
 		urb_stream->completions_seen = urb_stream->completions;
 		urb_stream->stalled = stalled;
 	}
 
-	if (stalled == was_stalled || (stalled && gave_up))
+	if (stalled == was_stalled)
 		return;
 
 	if (!stalled) {
@@ -1782,16 +1790,19 @@ static int jockey3_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	dev_dbg(&chip->intf0->dev, "PCM trigger stream %d, cmd %d\n", substream->stream, cmd);
 
 	/*
-	 * Refuse only START once disconnected. STOP must still clear @running:
-	 * the ALSA core ignores the error, and jockey3_pcm_sync_stop() relies on
-	 * @running being false so that no URB completion can join the safe zone
-	 * after it has drained.
+	 * Refuse only START, once disconnected or stalled. STOP must still clear
+	 * @running: the ALSA core ignores the error, and jockey3_pcm_sync_stop()
+	 * relies on @running being false so that no URB completion can join the
+	 * safe zone after it has drained.
 	 */
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
 		switch (cmd) {
 		case SNDRV_PCM_TRIGGER_START:
 			if (jockey3_is_disconnected(chip))
 				return -ENODEV;
+			/* It may have stalled since .prepare, which tests it too */
+			if (urb_stream->stalled)
+				return -EIO;
 			urb_stream->running = true;
 			break;
 		case SNDRV_PCM_TRIGGER_STOP:
