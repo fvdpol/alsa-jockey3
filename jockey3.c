@@ -765,6 +765,29 @@ static bool jockey3_urb_error_give_up(struct jockey3_chip *chip,
 	return true;
 }
 
+/**
+ * jockey3_urb_at_current_n() - was this URB submitted at the N now in use?
+ * @urb: the completed URB, before it is resubmitted
+ * @urb_stream: the direction it belongs to; its lock is held
+ *
+ * jockey3_pcm_set_n() changes N while URBs of the old length are still queued.
+ * Those must not move PCM data. They complete at the pace of the old N, so
+ * transferring the new N's worth for each would run the hardware pointer ahead
+ * of the device when N went up and behind it when N went down, and a capture
+ * URB longer than the new N can hold more than a period or even a buffer.
+ *
+ * So a stream started within that window begins once the URBs queued before it
+ * have drained, at most JOCKEY3_N_URBS transfers later. Until then playback
+ * sends silence and capture is dropped, as for an idle direction.
+ *
+ * Return: true if @urb may move PCM data.
+ */
+static bool jockey3_urb_at_current_n(const struct urb *urb,
+				     const struct jockey3_pcm_urb_stream *urb_stream)
+{
+	return urb->transfer_buffer_length == urb_stream->n_pkts * PLOYTEC_PKT_SIZE;
+}
+
 static void jockey3_capture_callback(struct urb *urb)
 {
 	struct jockey3_chip *chip = urb->context;
@@ -835,22 +858,11 @@ static void jockey3_capture_callback(struct urb *urb)
 
 		if (data_valid && !urb_stream->consec_errors &&
 		    !urb_stream->stopping &&
-		    urb_stream->running && urb_stream->substream) {
+		    urb_stream->running && urb_stream->substream &&
+		    jockey3_urb_at_current_n(urb, urb_stream)) {
 			urb_stream->callbacks_active++;
 			active = true;
 			substream = urb_stream->substream;
-
-			/*
-			 * No more than the N this direction runs at now. A URB
-			 * still in flight from before jockey3_pcm_set_n() lowered
-			 * N carries more packets than a period may hold: taking
-			 * them all could cross several period boundaries, which
-			 * the OR'd period_elapsed reports as one, or wrap a
-			 * buffer smaller than the URB within one callback. Only
-			 * the first few completions of a stream at a lower N are
-			 * affected, and they lose the excess.
-			 */
-			n_pkts = min_t(int, n_pkts, urb_stream->n_pkts);
 
 			for (sp = 0; sp < n_pkts; sp++)
 				period_elapsed |= jockey3_process_in_packet(chip,
@@ -1034,7 +1046,8 @@ static void jockey3_playback_callback(struct urb *urb)
 
 		if (data_valid && !urb_stream->consec_errors &&
 		    !urb_stream->stopping &&
-		    urb_stream->running && urb_stream->substream) {
+		    urb_stream->running && urb_stream->substream &&
+		    jockey3_urb_at_current_n(urb, urb_stream)) {
 			urb_stream->callbacks_active++;
 			active = true;
 			substream = urb_stream->substream;
@@ -1841,8 +1854,8 @@ static int jockey3_initialize_ploytec(struct jockey3_chip *chip, u32 *fw_version
  * Takes effect without tearing the URB ring down (see JOCKEY3_PLAYBACK_N for
  * why that is possible): each URB on this direction picks up the new N at its
  * own next resubmission, so the ring turns over onto it within at most
- * JOCKEY3_N_URBS completions. Until it has, jockey3_capture_callback() takes no
- * more than the new N packets from each URB.
+ * JOCKEY3_N_URBS completions. Until it has, the URBs of the old length move no
+ * PCM data; see jockey3_urb_at_current_n().
  *
  * Called unconditionally on every hw_params(), including when the rate is
  * unchanged and the URB ring is never touched: N is a per-open, per-period
