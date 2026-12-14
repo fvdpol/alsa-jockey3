@@ -121,7 +121,8 @@ at least one URB with data. When one has not:
 
 * a single ``dev_err()`` reports the stalled direction;
 * a running stream on it gets an xrun;
-* preparing a stream on it fails with ``EIO`` for as long as the stall lasts.
+* preparing or starting a stream on it fails with ``EIO`` for as long as the
+  stall lasts.
 
 The driver reports the stall and does not try to recover from it. Changing the
 sample rate, a suspend and resume cycle, or replugging the device restarts the
