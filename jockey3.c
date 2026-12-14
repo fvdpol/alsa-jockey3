@@ -2195,6 +2195,8 @@ static int jockey3_initialize(struct jockey3_chip *chip, int model)
 			 (fw_version >> 16) & 0xFF, (fw_version >> 8) & 0xFF,
 			 (fw_version >> 4) & 0x0F, fw_version & 0x0F);
 
+	dev_dbg(&chip->intf0->dev, "Using the %s codec\n", ploytec_codec_name);
+
 	rate = 44100;	// default sample rate at power-on
 	scoped_guard(mutex, &chip->rate_mutex)
 		jockey3_set_current_rate(chip, rate);
@@ -2889,35 +2891,7 @@ static struct usb_driver jockey3_driver = {
 	.id_table = jockey3_ids
 };
 
-/*
- * The codec's bit-spread lookup tables are module-global and unlocked, so they
- * are built once per module rather than per device.
- */
-static int __init jockey3_module_init(void)
-{
-	enum ploytec_codec_variant codec_variant = ploytec_initialize_codec();
-
-	switch (codec_variant) {
-	case PLOYTEC_CODEC_PORTABLE:
-		pr_debug("using portable codec\n");
-		break;
-	case PLOYTEC_CODEC_OPTIMIZED_64BIT:
-		pr_debug("using 64-bit optimized codec\n");
-		break;
-	case PLOYTEC_CODEC_OPTIMIZED_32BIT:
-		pr_debug("using 32-bit optimized codec\n");
-		break;
-	}
-
-	return usb_register(&jockey3_driver);
-}
-module_init(jockey3_module_init);
-
-static void __exit jockey3_module_exit(void)
-{
-	usb_deregister(&jockey3_driver);
-}
-module_exit(jockey3_module_exit);
+module_usb_driver(jockey3_driver);
 
 MODULE_AUTHOR("Frank van de Pol <fvdpol@gmail.com>");
 MODULE_DESCRIPTION(CARD_NAME " ALSA Driver");

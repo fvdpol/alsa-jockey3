@@ -80,10 +80,10 @@ DRIVER_SOURCES = [
     "ploytec_codec_test_vectors.h",
 ]
 
-# The driver's three public symbols, renamed per variant so all three
+# The driver's public symbols, renamed per variant so all three
 # implementations can coexist in one binary.
 PUBLIC_SYMBOLS = [
-    "ploytec_initialize_codec",
+    "ploytec_codec_name",
     "ploytec_encode_batch",
     "ploytec_decode_batch",
 ]
@@ -100,7 +100,7 @@ VARIANTS = {
     ),
     "opt32": (
         [],
-        "optimized codec, 32-bit bit-spread tables and nibble gather",
+        "optimized codec, 32-bit nibble bit-spread table and nibble gather",
     ),
 }
 
@@ -253,24 +253,11 @@ def generate_registry(candidates):
     for variant in VARIANTS:
         for symbol in PUBLIC_SYMBOLS:
             renamed = f"{variant}_{symbol}"
-            if symbol == "ploytec_initialize_codec":
-                lines.append(f"int {renamed}(void);")
-            elif symbol == "ploytec_encode_batch":
-                lines.append(f"void {renamed}(u8 *dest, const u8 *src, const int n_frames);")
+            if symbol == "ploytec_codec_name":
+                lines.append(f"extern const char * const {renamed};")
             else:
                 lines.append(f"void {renamed}(u8 *dest, const u8 *src, const int n_frames);")
         lines.append("")
-
-    # The driver's init returns an enum; wrap it to match the registry's
-    # void(void) init signature.
-    for variant in VARIANTS:
-        lines += [
-            f"static void {variant}_init_wrapper(void)",
-            "{",
-            f"\t{variant}_ploytec_initialize_codec();",
-            "}",
-            "",
-        ]
 
     for name, _ in candidates:
         lines += [
@@ -287,7 +274,6 @@ def generate_registry(candidates):
             f'\t\t.name = "{variant}",',
             f'\t\t.description = "{description}",',
             "\t\t.kind = PLOYTEC_IMPL_DRIVER,",
-            f"\t\t.init = {variant}_init_wrapper,",
             f"\t\t.encode = {variant}_ploytec_encode_batch,",
             f"\t\t.decode = {variant}_ploytec_decode_batch,",
             "\t},",

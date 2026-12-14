@@ -9,7 +9,7 @@ hottest code in the driver — and it exists in three versions:
 |---|---|---|
 | Portable reference | `CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC=y` | straightforward bit-by-bit scatter/gather |
 | 64-bit optimized | otherwise, if `CONFIG_64BIT` | 256-entry `u64` bit-spread table, magic-multiplier gather |
-| 32-bit optimized | otherwise | two 256-entry `u32` tables, nibble gather |
+| 32-bit optimized | otherwise | one 16-entry `u32` table, nibble gather |
 
 Exactly one is compiled into any given build. The optimized ones are 4–10×
 faster and are what every user actually runs, but they rely on SWAR tricks
@@ -292,9 +292,9 @@ You can confirm the branches really differ:
 ```sh
 size build/ploytec_codec_*.o
 #   text   data    bss  filename
-#    967      0      0  reference   <- no lookup table
-#   1081      0   2048  opt64       <- one 2 KB u64 table
-#   1729      0   2048  opt32       <- two 1 KB u32 tables
+#    946      8      0  reference   <- no lookup table
+#   3002      8      0  opt64       <- one constant 2 KB u64 table
+#   1754      8      0  opt32       <- one constant 64-byte u32 table
 ```
 
 Both optimized variants are *correct* on any host — `opt64` on a 32-bit

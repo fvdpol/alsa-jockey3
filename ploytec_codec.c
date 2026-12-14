@@ -164,7 +164,7 @@ static inline void ploytec_decode_s24_3le(u8 *dest, const u8 *src)
  * lands on bit 0 of 8 separate bytes.
  *
  * 64-Bit Implementation:
- * We use a precomputed 256-entry 64-bit LUT (ploytec_bit_spread). For any
+ * We use a constant 256-entry 64-bit LUT (ploytec_bit_spread_64). For any
  * byte value, the table returns a u64 where the bits are perfectly spaced out:
  * Input Byte:  0b11000000
  * u64 Return:  0x0000000000000101 (Bit 7 and 6 mapped to byte 0 and 1)
@@ -172,12 +172,12 @@ static inline void ploytec_decode_s24_3le(u8 *dest, const u8 *src)
  * By loading the spread values of two channels simultaneously, we shift the
  * second channel by 1 (<< 1) to align its bits to bit position 1, and bitwise
  * OR them together. This encodes two full channels into an 8-byte frame using
- * just one lookup and a single 64-bit store.
+ * just two lookups and a single 64-bit store.
  *
  * 32-Bit Implementation:
  * A 32-bit register cannot hold 8 spread bytes at once. Thus, the 32-bit
- * variant splits the input byte into two 4-bit nibbles using two distinct
- * 32-bit LUTs (high nibble and low nibble). Each lookup fills 4 bytes of
+ * variant splits the input byte into two 4-bit nibbles, which share one
+ * 16-entry 32-bit LUT (ploytec_bit_spread_32). Each lookup fills 4 bytes of
  * destination memory natively using 32-bit registers, maintaining low
  * register pressure and avoiding 64-bit arithmetic emulation penalties on
  * 32-bit architectures (like ARM32/armhf).
@@ -257,27 +257,84 @@ static inline void ploytec_decode_s24_3le(u8 *dest, const u8 *src)
  * of a 32-bit one, so the same frame needs half the operations.
  */
 
-static u64 ploytec_bit_spread_64[256];
+/* Bit (7 - @i) of the byte @b, moved to bit 0 of byte @i of a u64 */
+#define SPREAD_BIT(b, i)	((((b) >> (7 - (i))) & 1ULL) << ((i) * 8))
 
-/**
- * init_ploytec_bit_spread_lut64() - Build the 64-bit bit-spread lookup table
- *
- * Precomputes ploytec_bit_spread_64[], mapping each possible input byte to
- * the 8-byte bit-plane pattern used by ploytec_encode_s24_3le_lut64(). See
- * the optimization note above for details of the algorithm.
- */
-static void init_ploytec_bit_spread_lut64(void)
-{
-	for (int b = 0; b < 256; b++) {
-		u64 spread = 0;
+#define SPREAD(b)	(SPREAD_BIT(b, 0) | SPREAD_BIT(b, 1) |	\
+			 SPREAD_BIT(b, 2) | SPREAD_BIT(b, 3) |	\
+			 SPREAD_BIT(b, 4) | SPREAD_BIT(b, 5) |	\
+			 SPREAD_BIT(b, 6) | SPREAD_BIT(b, 7))
 
-		// Extract bit (7 - i) and place it into bit 0 of byte i
-		for (int i = 0; i < 8; i++)
-			spread |= (u64)((b >> (7 - i)) & 1) << (i * 8);
+/* The 8-byte bit-plane pattern of every possible input byte */
+static const u64 ploytec_bit_spread_64[256] = {
+	SPREAD(0x00), SPREAD(0x01), SPREAD(0x02), SPREAD(0x03),
+	SPREAD(0x04), SPREAD(0x05), SPREAD(0x06), SPREAD(0x07),
+	SPREAD(0x08), SPREAD(0x09), SPREAD(0x0a), SPREAD(0x0b),
+	SPREAD(0x0c), SPREAD(0x0d), SPREAD(0x0e), SPREAD(0x0f),
+	SPREAD(0x10), SPREAD(0x11), SPREAD(0x12), SPREAD(0x13),
+	SPREAD(0x14), SPREAD(0x15), SPREAD(0x16), SPREAD(0x17),
+	SPREAD(0x18), SPREAD(0x19), SPREAD(0x1a), SPREAD(0x1b),
+	SPREAD(0x1c), SPREAD(0x1d), SPREAD(0x1e), SPREAD(0x1f),
+	SPREAD(0x20), SPREAD(0x21), SPREAD(0x22), SPREAD(0x23),
+	SPREAD(0x24), SPREAD(0x25), SPREAD(0x26), SPREAD(0x27),
+	SPREAD(0x28), SPREAD(0x29), SPREAD(0x2a), SPREAD(0x2b),
+	SPREAD(0x2c), SPREAD(0x2d), SPREAD(0x2e), SPREAD(0x2f),
+	SPREAD(0x30), SPREAD(0x31), SPREAD(0x32), SPREAD(0x33),
+	SPREAD(0x34), SPREAD(0x35), SPREAD(0x36), SPREAD(0x37),
+	SPREAD(0x38), SPREAD(0x39), SPREAD(0x3a), SPREAD(0x3b),
+	SPREAD(0x3c), SPREAD(0x3d), SPREAD(0x3e), SPREAD(0x3f),
+	SPREAD(0x40), SPREAD(0x41), SPREAD(0x42), SPREAD(0x43),
+	SPREAD(0x44), SPREAD(0x45), SPREAD(0x46), SPREAD(0x47),
+	SPREAD(0x48), SPREAD(0x49), SPREAD(0x4a), SPREAD(0x4b),
+	SPREAD(0x4c), SPREAD(0x4d), SPREAD(0x4e), SPREAD(0x4f),
+	SPREAD(0x50), SPREAD(0x51), SPREAD(0x52), SPREAD(0x53),
+	SPREAD(0x54), SPREAD(0x55), SPREAD(0x56), SPREAD(0x57),
+	SPREAD(0x58), SPREAD(0x59), SPREAD(0x5a), SPREAD(0x5b),
+	SPREAD(0x5c), SPREAD(0x5d), SPREAD(0x5e), SPREAD(0x5f),
+	SPREAD(0x60), SPREAD(0x61), SPREAD(0x62), SPREAD(0x63),
+	SPREAD(0x64), SPREAD(0x65), SPREAD(0x66), SPREAD(0x67),
+	SPREAD(0x68), SPREAD(0x69), SPREAD(0x6a), SPREAD(0x6b),
+	SPREAD(0x6c), SPREAD(0x6d), SPREAD(0x6e), SPREAD(0x6f),
+	SPREAD(0x70), SPREAD(0x71), SPREAD(0x72), SPREAD(0x73),
+	SPREAD(0x74), SPREAD(0x75), SPREAD(0x76), SPREAD(0x77),
+	SPREAD(0x78), SPREAD(0x79), SPREAD(0x7a), SPREAD(0x7b),
+	SPREAD(0x7c), SPREAD(0x7d), SPREAD(0x7e), SPREAD(0x7f),
+	SPREAD(0x80), SPREAD(0x81), SPREAD(0x82), SPREAD(0x83),
+	SPREAD(0x84), SPREAD(0x85), SPREAD(0x86), SPREAD(0x87),
+	SPREAD(0x88), SPREAD(0x89), SPREAD(0x8a), SPREAD(0x8b),
+	SPREAD(0x8c), SPREAD(0x8d), SPREAD(0x8e), SPREAD(0x8f),
+	SPREAD(0x90), SPREAD(0x91), SPREAD(0x92), SPREAD(0x93),
+	SPREAD(0x94), SPREAD(0x95), SPREAD(0x96), SPREAD(0x97),
+	SPREAD(0x98), SPREAD(0x99), SPREAD(0x9a), SPREAD(0x9b),
+	SPREAD(0x9c), SPREAD(0x9d), SPREAD(0x9e), SPREAD(0x9f),
+	SPREAD(0xa0), SPREAD(0xa1), SPREAD(0xa2), SPREAD(0xa3),
+	SPREAD(0xa4), SPREAD(0xa5), SPREAD(0xa6), SPREAD(0xa7),
+	SPREAD(0xa8), SPREAD(0xa9), SPREAD(0xaa), SPREAD(0xab),
+	SPREAD(0xac), SPREAD(0xad), SPREAD(0xae), SPREAD(0xaf),
+	SPREAD(0xb0), SPREAD(0xb1), SPREAD(0xb2), SPREAD(0xb3),
+	SPREAD(0xb4), SPREAD(0xb5), SPREAD(0xb6), SPREAD(0xb7),
+	SPREAD(0xb8), SPREAD(0xb9), SPREAD(0xba), SPREAD(0xbb),
+	SPREAD(0xbc), SPREAD(0xbd), SPREAD(0xbe), SPREAD(0xbf),
+	SPREAD(0xc0), SPREAD(0xc1), SPREAD(0xc2), SPREAD(0xc3),
+	SPREAD(0xc4), SPREAD(0xc5), SPREAD(0xc6), SPREAD(0xc7),
+	SPREAD(0xc8), SPREAD(0xc9), SPREAD(0xca), SPREAD(0xcb),
+	SPREAD(0xcc), SPREAD(0xcd), SPREAD(0xce), SPREAD(0xcf),
+	SPREAD(0xd0), SPREAD(0xd1), SPREAD(0xd2), SPREAD(0xd3),
+	SPREAD(0xd4), SPREAD(0xd5), SPREAD(0xd6), SPREAD(0xd7),
+	SPREAD(0xd8), SPREAD(0xd9), SPREAD(0xda), SPREAD(0xdb),
+	SPREAD(0xdc), SPREAD(0xdd), SPREAD(0xde), SPREAD(0xdf),
+	SPREAD(0xe0), SPREAD(0xe1), SPREAD(0xe2), SPREAD(0xe3),
+	SPREAD(0xe4), SPREAD(0xe5), SPREAD(0xe6), SPREAD(0xe7),
+	SPREAD(0xe8), SPREAD(0xe9), SPREAD(0xea), SPREAD(0xeb),
+	SPREAD(0xec), SPREAD(0xed), SPREAD(0xee), SPREAD(0xef),
+	SPREAD(0xf0), SPREAD(0xf1), SPREAD(0xf2), SPREAD(0xf3),
+	SPREAD(0xf4), SPREAD(0xf5), SPREAD(0xf6), SPREAD(0xf7),
+	SPREAD(0xf8), SPREAD(0xf9), SPREAD(0xfa), SPREAD(0xfb),
+	SPREAD(0xfc), SPREAD(0xfd), SPREAD(0xfe), SPREAD(0xff),
+};
 
-		ploytec_bit_spread_64[b] = spread;
-	}
-}
+#undef SPREAD
+#undef SPREAD_BIT
 
 /**
  * ploytec_encode_s24_3le_lut64() - Encode 4-channel S24_3LE using the 64-bit LUT bit-spread method
@@ -383,34 +440,37 @@ static inline void ploytec_decode_s24_3le_pack64(u8 *dest, const u8 *src)
 }
 
 #else /* optimized codec, 32-bit build */
-static u32 ploytec_bit_spread_32_high[256];
-static u32 ploytec_bit_spread_32_low[256];
+
+/*
+ * The 4-byte bit-plane pattern of every possible nibble: bit (3 - i) of the
+ * index in bit 0 of byte i. Both nibbles of a byte use it.
+ */
+static const u32 ploytec_bit_spread_32[16] = {
+	0x00000000, 0x01000000, 0x00010000, 0x01010000,
+	0x00000100, 0x01000100, 0x00010100, 0x01010100,
+	0x00000001, 0x01000001, 0x00010001, 0x01010001,
+	0x00000101, 0x01000101, 0x00010101, 0x01010101,
+};
 
 /**
- * init_ploytec_bit_spread_lut32() - Build the 32-bit bit-spread lookup tables
+ * spread_byte_pair32() - Spread one byte of two channels over 8 wire bytes
+ * @dest: 8-byte destination
+ * @first: byte of the channel carried in bit 0
+ * @second: byte of the channel carried in bit 1
  *
- * Precomputes ploytec_bit_spread_32_high[] and ploytec_bit_spread_32_low[],
- * the 32-bit nibble-split equivalent of init_ploytec_bit_spread_lut64() for
- * architectures without efficient native 64-bit arithmetic. See the
- * optimization note above for details.
+ * Takes the bytes by value, so that each is loaded once although the compiler
+ * has to assume that the stores to @dest change the source buffer.
  */
-static void init_ploytec_bit_spread_lut32(void)
+static inline void spread_byte_pair32(u8 *dest, u8 first, u8 second)
 {
-	for (int b = 0; b < 256; b++) {
-		u32 high_spread = 0;
-		u32 low_spread  = 0;
-
-		// Process high nibble (bits 7 down to 4) -> maps to bytes 0 to 3
-		for (int i = 0; i < 4; i++)
-			high_spread |= (u32)((b >> (7 - i)) & 1) << (i * 8);
-
-		// Process low nibble (bits 3 down to 0) -> maps to bytes 0 to 3
-		for (int i = 0; i < 4; i++)
-			low_spread  |= (u32)((b >> (3 - i)) & 1) << (i * 8);
-
-		ploytec_bit_spread_32_high[b] = high_spread;
-		ploytec_bit_spread_32_low[b]  = low_spread;
-	}
+	/*
+	 * put_unaligned_le32 safely writes a 32-bit value in Little Endian
+	 * order, even if the target CPU is Big Endian or alignment-strict.
+	 */
+	put_unaligned_le32(ploytec_bit_spread_32[first >> 4] |
+			   (ploytec_bit_spread_32[second >> 4] << 1), dest);
+	put_unaligned_le32(ploytec_bit_spread_32[first & 0xf] |
+			   (ploytec_bit_spread_32[second & 0xf] << 1), dest + 4);
 }
 
 /**
@@ -423,48 +483,15 @@ static void init_ploytec_bit_spread_lut32(void)
  */
 static inline void ploytec_encode_s24_3le_lut32(u8 *dest, const u8 *src)
 {
-	/*
-	 * put_unaligned_le32 safely writes a 32-bit value in Little Endian
-	 * order, even if the target CPU is Big Endian or alignment-strict.
-	 */
+	// First 24 bytes: odd channels (ALSA Ch 1 & 3), most significant byte first
+	spread_byte_pair32(dest + 0, src[2], src[8]);
+	spread_byte_pair32(dest + 8, src[1], src[7]);
+	spread_byte_pair32(dest + 16, src[0], src[6]);
 
-	// First 24 bytes: Odd channels (ALSA Ch 1 [src 0,1,2] & Ch 3 [src 6,7,8])
-	// Block 1: Most Significant Bytes
-	put_unaligned_le32(ploytec_bit_spread_32_high[src[2]] |
-			   (ploytec_bit_spread_32_high[src[8]] << 1), dest + 0);
-	put_unaligned_le32(ploytec_bit_spread_32_low[src[2]]  |
-			   (ploytec_bit_spread_32_low[src[8]]  << 1), dest + 4);
-
-	// Block 2: Middle Bytes
-	put_unaligned_le32(ploytec_bit_spread_32_high[src[1]] |
-			   (ploytec_bit_spread_32_high[src[7]] << 1), dest + 8);
-	put_unaligned_le32(ploytec_bit_spread_32_low[src[1]]  |
-			   (ploytec_bit_spread_32_low[src[7]]  << 1), dest + 12);
-
-	// Block 3: Least Significant Bytes
-	put_unaligned_le32(ploytec_bit_spread_32_high[src[0]] |
-			   (ploytec_bit_spread_32_high[src[6]] << 1), dest + 16);
-	put_unaligned_le32(ploytec_bit_spread_32_low[src[0]]  |
-			   (ploytec_bit_spread_32_low[src[6]]  << 1), dest + 20);
-
-	// Second 24 bytes: Even channels (ALSA Ch 2 [src 3,4,5] & Ch 4 [src 9,10,11])
-	// Block 1: Most Significant Bytes
-	put_unaligned_le32(ploytec_bit_spread_32_high[src[5]] |
-			   (ploytec_bit_spread_32_high[src[11]] << 1), dest + 24);
-	put_unaligned_le32(ploytec_bit_spread_32_low[src[5]]  |
-			   (ploytec_bit_spread_32_low[src[11]]  << 1), dest + 28);
-
-	// Block 2: Middle Bytes
-	put_unaligned_le32(ploytec_bit_spread_32_high[src[4]] |
-			   (ploytec_bit_spread_32_high[src[10]] << 1), dest + 32);
-	put_unaligned_le32(ploytec_bit_spread_32_low[src[4]]  |
-			   (ploytec_bit_spread_32_low[src[10]]  << 1), dest + 36);
-
-	// Block 3: Least Significant Bytes
-	put_unaligned_le32(ploytec_bit_spread_32_high[src[3]] |
-			   (ploytec_bit_spread_32_high[src[9]] << 1), dest + 40);
-	put_unaligned_le32(ploytec_bit_spread_32_low[src[3]]  |
-			   (ploytec_bit_spread_32_low[src[9]]  << 1), dest + 44);
+	// Second 24 bytes: even channels (ALSA Ch 2 & 4)
+	spread_byte_pair32(dest + 24, src[5], src[11]);
+	spread_byte_pair32(dest + 32, src[4], src[10]);
+	spread_byte_pair32(dest + 40, src[3], src[9]);
 }
 
 /**
@@ -553,10 +580,7 @@ static inline void ploytec_decode_s24_3le_pack32(u8 *dest, const u8 *src)
  */
 #if IS_ENABLED(CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC)
 
-static const enum ploytec_codec_variant ploytec_codec_selected =
-	PLOYTEC_CODEC_PORTABLE;
-
-static void ploytec_codec_init_tables(void) { }
+const char * const ploytec_codec_name = "portable reference";
 
 static inline void ploytec_encode_frame(u8 *dest, const u8 *src)
 {
@@ -570,13 +594,7 @@ static inline void ploytec_decode_frame(u8 *dest, const u8 *src)
 
 #elif defined(CONFIG_64BIT)
 
-static const enum ploytec_codec_variant ploytec_codec_selected =
-	PLOYTEC_CODEC_OPTIMIZED_64BIT;
-
-static void ploytec_codec_init_tables(void)
-{
-	init_ploytec_bit_spread_lut64();
-}
+const char * const ploytec_codec_name = "64-bit optimized";
 
 static inline void ploytec_encode_frame(u8 *dest, const u8 *src)
 {
@@ -590,13 +608,7 @@ static inline void ploytec_decode_frame(u8 *dest, const u8 *src)
 
 #else
 
-static const enum ploytec_codec_variant ploytec_codec_selected =
-	PLOYTEC_CODEC_OPTIMIZED_32BIT;
-
-static void ploytec_codec_init_tables(void)
-{
-	init_ploytec_bit_spread_lut32();
-}
+const char * const ploytec_codec_name = "32-bit optimized";
 
 static inline void ploytec_encode_frame(u8 *dest, const u8 *src)
 {
@@ -609,28 +621,6 @@ static inline void ploytec_decode_frame(u8 *dest, const u8 *src)
 }
 
 #endif
-
-/**
- * ploytec_initialize_codec() - Initialize the codec's pre-computed lookup tables
- *
- * Builds the bit-spread lookup table(s) used by the optimized encoder/decoder.
- * Must be called before any call to ploytec_encode_batch() or
- * ploytec_decode_batch(). Only the first call builds them: a later one may run
- * while URB completions are reading the tables, as the KUnit suite linked into
- * the module does.
- *
- * Return: which codec variant this build selected, for the caller to log.
- */
-enum ploytec_codec_variant ploytec_initialize_codec(void)
-{
-	static bool initialized;
-
-	if (!initialized) {
-		ploytec_codec_init_tables();
-		initialized = true;
-	}
-	return ploytec_codec_selected;
-}
 
 /**
  * ploytec_encode_batch() - Encode a number of 4-channel S24_3LE to 48-byte Ploytec frames

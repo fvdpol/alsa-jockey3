@@ -11,7 +11,7 @@
  *
  * ploytec_codec.c carries three implementations of one bit-scatter/gather
  * algorithm - a portable reference plus 32-bit and 64-bit SWAR variants that
- * use magic-multiplier tricks and 256-entry lookup tables. Exactly one is
+ * use magic-multiplier tricks and lookup tables. Exactly one is
  * compiled into any given build, chosen by CONFIG_64BIT and
  * CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC. The optimized paths are 4-10x
  * faster and are what every user actually runs, but they are not obviously
@@ -835,31 +835,14 @@ static void ploytec_test_decode_ignores_unused_bits(struct kunit *test)
  */
 static void ploytec_test_codec_variant_matches_build(struct kunit *test)
 {
-	enum ploytec_codec_variant variant = ploytec_initialize_codec();
+	const char *want = IS_ENABLED(CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC) ? "portable reference" :
+			   IS_ENABLED(CONFIG_64BIT) ? "64-bit optimized" :
+						      "32-bit optimized";
 
-	if (IS_ENABLED(CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC))
-		KUNIT_EXPECT_EQ_MSG(test, variant, PLOYTEC_CODEC_PORTABLE,
-				    "REFERENCE_CODEC is set but the portable codec was not selected");
-	else if (IS_ENABLED(CONFIG_64BIT))
-		KUNIT_EXPECT_EQ_MSG(test, variant, PLOYTEC_CODEC_OPTIMIZED_64BIT,
-				    "64-bit build did not select the 64-bit codec");
-	else
-		KUNIT_EXPECT_EQ_MSG(test, variant, PLOYTEC_CODEC_OPTIMIZED_32BIT,
-				    "32-bit build did not select the 32-bit codec");
+	KUNIT_EXPECT_STREQ(test, ploytec_codec_name, want);
 }
 
 /* --- Suite ---------------------------------------------------------------- */
-
-static int ploytec_codec_suite_init(struct kunit_suite *suite)
-{
-	/*
-	 * The lookup tables the optimized codecs need. module_init() has
-	 * normally built them already, and then this does nothing.
-	 */
-	ploytec_initialize_codec();
-
-	return 0;
-}
 
 static struct kunit_case ploytec_codec_test_cases[] = {
 	KUNIT_CASE_PARAM(ploytec_test_encode_known_vectors,
@@ -890,7 +873,6 @@ static struct kunit_case ploytec_codec_test_cases[] = {
 
 static struct kunit_suite ploytec_codec_suite = {
 	.name = "ploytec-codec",
-	.suite_init = ploytec_codec_suite_init,
 	.test_cases = ploytec_codec_test_cases,
 };
 
