@@ -93,8 +93,10 @@ profiles:
       - {id: JT-PCM-009,   iterations: 1}
       - {id: JT-PCM-010,   iterations: 1}
       - {id: JT-PCM-011,   iterations: 1}
+      - {id: JT-PCM-013,   iterations: 1}
       - {id: JT-RATE-001,  iterations: 1, params: {iterations_per_run: 25}}
       - {id: JT-RATE-002,  iterations: 1}
+      - {id: JT-RATE-005,  iterations: 1}
       - {id: JT-AUDIO-001, iterations: 1, params: {rates: [44100, 96000]}}
       - {id: JT-AUDIO-002, iterations: 1}
       - {id: JT-AUDIO-003, iterations: 1}

@@ -1003,6 +1003,29 @@ cases:
       IN while the PCM URBs are stopped, the feature is closed and this case
       never becomes implemented.
 
+  - id: JT-PCM-013
+    title: Hardware pointer keeps pace right after a period change
+    area: PCM
+    level: L3
+    mode: automated
+    status: implemented
+    requires: [device]
+    exec: cases/pcm_period_switch.py
+    params:
+      rate: 44100
+      repeats: 20
+    metrics: [results, switches_never_in_window, worst_frames]
+    pass: >
+      After the period size changes the packets per URB, a stream started at
+      once moves its pointer at the pace of the sample rate from its first
+      frame on, within two URBs, for every switch that came within the window.
+    notes: >
+      Regression cover for the finding both public Sashiko reviews made (v5
+      #12, v6 patch 7): URBs queued at the old packet count moved the new
+      amount of data. Fails on every driver up to v6. Switches from N=1 and 2
+      may never come within their window of 2 to 4 ms on a slow host; that is
+      reported as switches_never_in_window, not as a failure.
+
   # ------------------------------------------------------------------- RATE
 
   - id: JT-RATE-001
@@ -1497,6 +1520,23 @@ cases:
       metric lib/rules.yaml attaches to the driver's own -19 log lines. A run
       of zeroes means nothing was provoked, which is different from a clean
       pass and must not read as one.
+
+  - id: JT-RATE-005
+    title: An open stream follows the rate the other direction holds
+    area: RATE
+    level: L3
+    mode: automated
+    status: implemented
+    requires: [device]
+    exec: cases/rate_follow.py
+    metrics: [checks]
+    pass: >
+      With both directions open throughout, each one offers all rates while the
+      other holds none, and exactly the held rate while it does, also after the
+      other direction moved to another rate.
+    notes: >
+      Drivers up to v6 fixed the offered rates when the stream was opened, so
+      this fails on them.
 
   # ------------------------------------------------------------------ AUDIO
 
