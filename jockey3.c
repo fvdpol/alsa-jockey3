@@ -152,7 +152,7 @@ MODULE_PARM_DESC(enable, "Enable " CARD_NAME " soundcard.");
  *
  * rate_mutex covers the hardware rate and every stop and start of the URB
  * rings once the card is registered. jockey3_pcm_hw_params() takes the USB
- * device lock outside it; see there.
+ * device lock outside it, but only by polling for it; see there.
  *
  * jockey3_stall_work() takes the leaf spinlocks and the ALSA stream lock but
  * never rate_mutex, which is what lets jockey3_stop_urbs() wait for it with
@@ -1963,6 +1963,7 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 {
 	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int rate = params_rate(hw_params);
+	int ret;
 
 	dev_dbg(&chip->intf0->dev, "PCM hw_params rate %u, rate_committed_streams %d\n",
 		rate, jockey3_rate_committed_streams(chip));
@@ -1979,14 +1980,29 @@ static int jockey3_pcm_hw_params(struct snd_pcm_substream *substream,
 	 * else; both reach remove_intf_ep_devs(), whose only guard is the
 	 * unlocked bitfield intf->ep_devs_created.
 	 *
+	 * Not a plain usb_lock_device(): the ALSA core holds
+	 * runtime->buffer_mutex here, and an unplug holds the device lock while
+	 * it waits for pcm->open_mutex, which a concurrent close and prepare
+	 * can make depend on buffer_mutex. Lockdep does not see that cycle, as
+	 * it does not validate device locks. The helper below polls instead,
+	 * and gives up once the device or the interface is going away, or after
+	 * a second. A rate change on the other direction holds the lock for
+	 * about a quarter of that.
+	 *
 	 * The lock cannot move down into ploytec_initialize_device(): that also
 	 * runs from callbacks the USB core makes with the lock already held,
 	 * and it is not recursive. It goes outside rate_mutex, which is the
 	 * order those callbacks take the two in.
 	 */
-	guard(device)(&chip->dev->dev);
+	ret = usb_lock_device_for_reset(chip->dev, chip->intf0);
+	if (ret < 0) {
+		dev_dbg(&chip->intf0->dev, "hw_params: no device lock: %d\n", ret);
+		return ret == -EINTR ? -ENODEV : ret;
+	}
 
-	return jockey3_pcm_change_rate(chip, substream, rate);
+	ret = jockey3_pcm_change_rate(chip, substream, rate);
+	usb_unlock_device(chip->dev);
+	return ret;
 }
 
 /*
