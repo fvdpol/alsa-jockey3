@@ -2820,12 +2820,17 @@ static int jockey3_pre_reset(struct usb_interface *intf)
 	struct jockey3_chip *chip = usb_get_intfdata(intf);
 
 	if (chip && intf == chip->intf0) {
-		/* Running streams lose their place; tell them before the gap */
-		jockey3_report_xrun(&chip->playback);
-		jockey3_report_xrun(&chip->capture);
-
 		scoped_guard(mutex, &chip->rate_mutex)
 			jockey3_stop_urbs(chip);
+
+		/*
+		 * Running streams lost their place. Told only now: a stream
+		 * that restarted before the stop would lose its data as well,
+		 * without a second xrun. One that starts from here on gets the
+		 * ring post_reset() starts.
+		 */
+		jockey3_report_xrun(&chip->playback);
+		jockey3_report_xrun(&chip->capture);
 	}
 	return 0;
 }
