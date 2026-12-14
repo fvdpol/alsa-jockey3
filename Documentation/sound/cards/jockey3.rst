@@ -99,8 +99,8 @@ Sample rate
 
 Changing the sample rate requires stopping the URBs, reprogramming the device
 over the control endpoint, and restarting them. The device has one rate for
-both directions: while one direction has a rate set, the other can only be
-opened at that rate.
+both directions: while one direction has a rate set, that is the only rate the
+other one offers.
 
 Stall detection
 ===============

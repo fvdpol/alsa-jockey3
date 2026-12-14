@@ -448,7 +448,7 @@ static void jockey3_set_rate_committed(struct jockey3_chip *chip, const int dire
  * Whether the direction other than @direction holds the hardware rate, i.e. has
  * had a rate accepted by jockey3_pcm_hw_params() and not yet released it by
  * jockey3_pcm_hw_free(). The device has a single rate for both directions, so
- * this is what the open-time constraint and the hw_params interlock key off.
+ * this is what jockey3_hw_rule_rate() and the hw_params interlock key off.
  *
  * Deliberately not whether that stream is *running*: .trigger is what sets
  * @running, so a stream that is open, has its rate fixed and is merely waiting
@@ -459,12 +459,6 @@ static void jockey3_set_rate_committed(struct jockey3_chip *chip, const int dire
  * opens both directions before calling hw_params on either, and counting opens
  * would pin the second one to whatever rate the device happens to be sitting
  * at, refusing an otherwise legal rate change.
- *
- * One consequence is worth knowing: the constraint jockey3_pcm_open() applies
- * is permanent for that substream's runtime, while a commitment is not, so a
- * stream that opened while the other direction held a rate stays pinned to it
- * even after that direction closes. That is inherent to a device with a single
- * rate for both directions, and is the safe side of the trade.
  */
 static bool jockey3_peer_holds_rate(struct jockey3_chip *chip, const int direction)
 {
@@ -1626,6 +1620,29 @@ static const struct snd_pcm_hardware jockey3_pcm_hw_capture = {
 	.periods_max		= 1024,
 };
 
+/*
+ * Offer only the rate the other direction holds, if it holds one. A rule rather
+ * than a constraint set at open, because the claim comes and goes while this
+ * stream is open: the rule is evaluated at every refinement and follows it.
+ */
+static int jockey3_hw_rule_rate(struct snd_pcm_hw_params *params,
+				struct snd_pcm_hw_rule *rule)
+{
+	struct snd_pcm_substream *substream = rule->private;
+	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
+	struct snd_interval held = { .integer = 1 };
+
+	/* Also waits out a rate change in progress on the other direction */
+	guard(mutex)(&chip->rate_mutex);
+
+	if (!jockey3_peer_holds_rate(chip, substream->stream))
+		return 0;
+
+	held.min = chip->current_rate;
+	held.max = chip->current_rate;
+	return snd_interval_refine(hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE), &held);
+}
+
 static int jockey3_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct jockey3_chip *chip = snd_pcm_substream_chip(substream);
@@ -1647,25 +1664,11 @@ static int jockey3_pcm_open(struct snd_pcm_substream *substream)
 	if (ret < 0)
 		return ret;
 
-	/*
-	 * Rate constraints under rate_mutex, which also excludes a concurrent
-	 * rate change in jockey3_pcm_hw_params(). Re-check for disconnect here:
-	 * the check above raced with anything that happened while we were not
-	 * holding the mutex.
-	 */
-	scoped_guard(mutex, &chip->rate_mutex) {
-		if (jockey3_is_disconnected(chip))
-			return -ENODEV;
-
-		if (jockey3_peer_holds_rate(chip, substream->stream)) {
-			/* Force the new stream to match the existing hardware rate */
-			ret = snd_pcm_hw_constraint_single(runtime,
-							   SNDRV_PCM_HW_PARAM_RATE,
-							   chip->current_rate);
-			if (ret < 0)
-				return ret;
-		}
-	}
+	ret = snd_pcm_hw_rule_add(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+				  jockey3_hw_rule_rate, substream,
+				  SNDRV_PCM_HW_PARAM_RATE, -1);
+	if (ret < 0)
+		return ret;
 
 	/* Substream registration under spinlock to ensure memory consistency to the ISR*/
 	scoped_guard(spinlock_irqsave, &urb_stream->lock) {
@@ -1924,11 +1927,9 @@ static int jockey3_pcm_apply_params(struct jockey3_chip *chip,
 		return -ENODEV;
 
 	/*
-	 * The other direction already holds the rate. The ALSA core
-	 * should have enforced the constraint from jockey3_pcm_open(),
-	 * so this is a backstop -- but it is also the only check that
-	 * covers a stream which opened while the device was idle and
-	 * only now asks for a rate the other direction has since fixed.
+	 * The other direction already holds the rate. jockey3_hw_rule_rate()
+	 * refuses that earlier, unless the other direction claimed the rate
+	 * after this stream's parameters were refined.
 	 *
 	 * This direction's own claim does not count: an application may run
 	 * hw_params again at a different rate.
@@ -2658,9 +2659,9 @@ static void jockey3_disconnect(struct usb_interface *intf)
 
 		/*
 		 * Under rate_mutex, like every other stop and start of the
-		 * rings once the card is registered. A PCM open is all that can
-		 * hold it here: a rate change runs under the device lock this
-		 * unbind holds.
+		 * rings once the card is registered. Only a PCM parameter
+		 * refinement can hold it here, and only for a moment: a rate
+		 * change runs under the device lock this unbind holds.
 		 */
 		scoped_guard(mutex, &chip->rate_mutex)
 			jockey3_stop_urbs(chip);
