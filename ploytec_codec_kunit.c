@@ -835,9 +835,14 @@ static void ploytec_test_decode_ignores_unused_bits(struct kunit *test)
  */
 static void ploytec_test_codec_variant_matches_build(struct kunit *test)
 {
-	const char *want = IS_ENABLED(CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC) ? "portable reference" :
-			   IS_ENABLED(CONFIG_64BIT) ? "64-bit optimized" :
-						      "32-bit optimized";
+	const char *want;
+
+	if (IS_ENABLED(CONFIG_SND_USB_JOCKEY3_REFERENCE_CODEC))
+		want = "portable reference";
+	else if (IS_ENABLED(CONFIG_64BIT))
+		want = "64-bit optimized";
+	else
+		want = "32-bit optimized";
 
 	KUNIT_EXPECT_STREQ(test, ploytec_codec_name, want);
 }

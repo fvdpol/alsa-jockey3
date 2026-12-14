@@ -257,13 +257,14 @@ static inline void ploytec_decode_s24_3le(u8 *dest, const u8 *src)
  * of a 32-bit one, so the same frame needs half the operations.
  */
 
-/* Bit (7 - @i) of the byte @b, moved to bit 0 of byte @i of a u64 */
-#define SPREAD_BIT(b, i)	((((b) >> (7 - (i))) & 1ULL) << ((i) * 8))
-
-#define SPREAD(b)	(SPREAD_BIT(b, 0) | SPREAD_BIT(b, 1) |	\
-			 SPREAD_BIT(b, 2) | SPREAD_BIT(b, 3) |	\
-			 SPREAD_BIT(b, 4) | SPREAD_BIT(b, 5) |	\
-			 SPREAD_BIT(b, 6) | SPREAD_BIT(b, 7))
+/*
+ * Bit (7 - i) of @b in bit 0 of byte i, for all eight bytes: copy @b to every
+ * byte, keep in each the one bit it is to carry, and let the addition move
+ * "not zero" to bit 7. No byte carries into the next: 0x80 + 0x7f is 0xff.
+ */
+#define SPREAD(b)							\
+	(((((b) * 0x0101010101010101ULL & 0x0102040810204080ULL) +	\
+	   0x7f7f7f7f7f7f7f7fULL) >> 7) & 0x0101010101010101ULL)
 
 /* The 8-byte bit-plane pattern of every possible input byte */
 static const u64 ploytec_bit_spread_64[256] = {
@@ -334,7 +335,6 @@ static const u64 ploytec_bit_spread_64[256] = {
 };
 
 #undef SPREAD
-#undef SPREAD_BIT
 
 /**
  * ploytec_encode_s24_3le_lut64() - Encode 4-channel S24_3LE using the 64-bit LUT bit-spread method
