@@ -6,6 +6,8 @@
  *   Copyright (c) 2026 by Frank van de Pol <fvdpol@gmail.com>
  */
 
+#include <linux/cache.h>
+#include <linux/prefetch.h>
 #include <linux/unaligned.h>
 #include <linux/string.h>
 #include "ploytec_codec.h"
@@ -637,6 +639,17 @@ void ploytec_encode_batch(u8 *dest, const u8 *src, const int n_frames)
 	}
 }
 
+/*
+ * Captured data comes in by DMA, so it is usually not in the cache, and not
+ * every CPU reads ahead by itself: a Raspberry Pi 1 spends half of the decoding
+ * time waiting for it. Ask for a frame while the one before it is decoded.
+ */
+static inline void ploytec_prefetch_capture_frame(const u8 *src)
+{
+	for (int i = 0; i < PLOYTEC_CAPTURE_FRAME_SIZE; i += L1_CACHE_BYTES)
+		prefetch(src + i);
+}
+
 /**
  * ploytec_decode_batch() - Decode a number of 64-byte Ploytec frames to 6-channel S24_3LE
  * @dest: n_frames * 18-byte destination buffer (6 channels * 3 bytes)
@@ -646,6 +659,10 @@ void ploytec_encode_batch(u8 *dest, const u8 *src, const int n_frames)
 void ploytec_decode_batch(u8 *dest, const u8 *src, const int n_frames)
 {
 	for (int f = 0; f < n_frames; f++) {
+		/* Not past the packet: another URB's buffer may follow it */
+		if (f + 1 < n_frames)
+			ploytec_prefetch_capture_frame(src + PLOYTEC_CAPTURE_FRAME_SIZE);
+
 		ploytec_decode_frame(dest, src);
 		dest += PLOYTEC_CAPTURE_PCM_FRAME_SIZE;
 		src += PLOYTEC_CAPTURE_FRAME_SIZE;
