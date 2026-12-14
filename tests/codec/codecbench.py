@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -309,6 +310,23 @@ def compile_one(cc, cflags, source, output, extra=None):
     return run(cmd)
 
 
+def kernel_codegen_flags(cc):
+    """Options that keep the codecs to the registers the kernel may use.
+
+    kbuild bans the vector registers; user space has them, and gcc uses them
+    for these loops. On a Raspberry Pi 4 that made the decoder look a quarter
+    faster than it is in the driver (36 instead of 47 ns/frame).
+    """
+    machine = subprocess.run([cc, "-dumpmachine"], capture_output=True,
+                             text=True, check=True).stdout
+    arch = machine.split("-")[0]
+    if arch == "aarch64":
+        return ["-mgeneral-regs-only"]
+    if arch == "x86_64" or re.fullmatch(r"i[3-6]86", arch):
+        return ["-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-avx"]
+    return []
+
+
 def build(args):
     cc = args.cc
     if args.cross:
@@ -333,6 +351,7 @@ def build(args):
     if args.static:
         cflags.append("-static")
 
+    codec_cflags = cflags + kernel_codegen_flags(cc)
     objects = []
 
     # One object per driver variant, all from the same copied file.
@@ -341,14 +360,14 @@ def build(args):
         obj = os.path.join(BUILD_DIR, f"ploytec_codec_{variant}.o")
         extra = [f"-D{d}" for d in defines]
         extra += [f"-D{sym}={variant}_{sym}" for sym in PUBLIC_SYMBOLS]
-        if compile_one(cc, cflags, codec_src, obj, extra) != 0:
+        if compile_one(cc, codec_cflags, codec_src, obj, extra) != 0:
             return 1
         objects.append(obj)
 
     candidates = discover_candidates()
     for name, path in candidates:
         obj = os.path.join(BUILD_DIR, f"candidate_{name}.o")
-        if compile_one(cc, cflags, path, obj) != 0:
+        if compile_one(cc, codec_cflags, path, obj) != 0:
             return 1
         objects.append(obj)
 

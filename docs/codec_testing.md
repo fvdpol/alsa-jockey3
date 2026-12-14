@@ -366,7 +366,8 @@ must come from native runs on real hardware.
 ### Inside the kernel
 
 `codecbench.py` runs in user space, where the compiler gets other options than
-kbuild gives it. `tests/codec/kbench/` is a module that times the same codec
+kbuild gives it. It bans the vector registers for the codecs, as the kernel
+does, which is the one option that was found to matter (on a Raspberry Pi 4). `tests/codec/kbench/` is a module that times the same codec
 source as the kernel compiles it, to check whether the user-space numbers hold:
 
 ```sh
