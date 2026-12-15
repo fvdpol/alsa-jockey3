@@ -32,9 +32,11 @@ main ─── … ─── X                          the driver as it is
   and nothing else, so `P1` is a pure addition. It is not part of the series
   and never leaves this repository.
 - `P1..Pn` each add one piece back, and carry the final kernel commit message:
-  subject, body, then exactly `Assisted-by: LLM` and `Signed-off-by:`. The
-  maintainer asked for the single generic `Assisted-by:` line in place of one
-  per model. No other trailers: the export copies the message verbatim.
+  subject, body, then exactly one `Signed-off-by:`. No other trailers: the
+  export copies the message verbatim. v4 to v6 also carried
+  `Assisted-by: LLM`, as the maintainer had asked on v4. The kernel dropped
+  that tag in 1e035297ffda (v7.4-rc1), and so did this series from v7 on: the
+  cover letter describes how the tools were used.
 - `git diff X Pn` must be empty, for the whole tree.
   `export-series.sh --expect-repo main` checks the driver files: it builds
   `main`'s kernel tree the same way and compares it with the tip.
