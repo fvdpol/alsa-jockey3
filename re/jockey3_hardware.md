@@ -62,6 +62,15 @@ Linux driver talks to.
   capture URBs. Note: issue #26 is *not* evidence for this -- there all
   endpoints were gone and a full USB reset fixed it; capture open only
   detected the wedge.
+- **Answered in part (2026-12-14): capture needs the playback stream.** The
+  F3 injection test on the Pi 4 (`docs/core_series.md` on `core`) made every
+  playback URB fail until playback gave up, with the capture URBs still
+  submitted. Capture then stopped completing as well, within a second: the
+  stall check reported it 1.8 s after the give-up, in both runs. The URBs that
+  "failed" had gone out on the wire (the injection rewrites the status on
+  completion), so to the device the playback stream simply stopped. A rate
+  change restarted both. Still open: whether playback alone keeps MIDI IN
+  going, and whether playback needs capture.
 
 ### STM8S207 -- the control surface MCU
 
