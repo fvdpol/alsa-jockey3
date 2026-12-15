@@ -1056,11 +1056,12 @@ static void jockey3_playback_callback(struct urb *urb)
 			for (sp = 0; sp < submit_pkts; sp++)
 				period_elapsed |= jockey3_process_out_packet(chip,
 					buf + sp * PLOYTEC_PKT_SIZE);
-		} else {
-			for (sp = 0; sp < submit_pkts; sp++)
-				jockey3_silence_out_packet(buf + sp * PLOYTEC_PKT_SIZE);
 		}
 	}
+
+	/* Outside the lock: the buffer belongs to this URB alone */
+	for (sp = 0; !active && sp < submit_pkts; sp++)
+		jockey3_silence_out_packet(buf + sp * PLOYTEC_PKT_SIZE);
 
 	/*
 	 * The outgoing MIDI data is encapsulated in the playback stream, one
