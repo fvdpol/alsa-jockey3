@@ -481,3 +481,16 @@ for, and a rate change restarted both. It means one more way to reach a capture
 stall in the field: any playback failure that ends the playback ring.
 
 Not run on v7: a debug kernel with lockdep, a usbfs reset, the Pi 1 and i386.
+
+### v7 candidate on the Raspberry Pi 1B+ (2026-12-15)
+
+Kernel `7.4.0-rc6-alsa-prod-rpi-v6` (armhf, dwc2 host controller), production
+config, a small run. Driver: the same `262ae87`, build-id `448f8688`; injection
+module `eeb87257`.
+
+| What | Result |
+|---|---|
+| `smoke` profile, run `20261215T004113Z-smoke` | 12 pass, 1 fail. The fail is `JT-RATE-001`: one of 12 measurements read the playback clock at 38660 Hz. That measurement had 2 playback underruns, and the pointer stopped twice and restarted from zero; the other 11 were within 1.1%. The device can only run at its four rates, so this is the host: the single 700 MHz core feeds `aplay`, `arecord` and the case's own polling. The Pi 1 soak in September (driver `8967dbcc`) failed the same way in about 1 run in 7, always with underruns. Kernel log clean. |
+| `JT-RATE-005`, run `20261215T005530Z-functional` | pass, 14 checks |
+| `JT-PCM-013`, same run | Tested nothing: no start came within the first quarter of the drain window (0.45 to 3.6 ms) in 200 tries, because Python and libasound are too slow for it on this machine. Reported as a fail; it should be "blocked". |
+| F3: a direction that gave up | 16 of 16 checks; xrun after 25 ms (playback) and 15 ms (capture). Capture stalled 1.6 s after playback gave up, as on the Pi 4. |
