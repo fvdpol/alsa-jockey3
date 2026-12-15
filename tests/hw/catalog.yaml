@@ -1014,7 +1014,7 @@ cases:
     params:
       rate: 44100
       repeats: 20
-    metrics: [results, switches_never_in_window, worst_frames]
+    metrics: [results, switches_never_in_window, worst_frames, fastest_start_ms]
     pass: >
       After the period size changes the packets per URB, a stream started at
       once moves its pointer at the pace of the sample rate from its first
@@ -1024,7 +1024,9 @@ cases:
       #12, v6 patch 7): URBs queued at the old packet count moved the new
       amount of data. Fails on every driver up to v6. Switches from N=1 and 2
       may never come within their window of 2 to 4 ms on a slow host; that is
-      reported as switches_never_in_window, not as a failure.
+      reported as switches_never_in_window, not as a failure. A host where no
+      switch comes within it (a Raspberry Pi 1) tests nothing: blocked, with
+      fastest_start_ms.
 
   # ------------------------------------------------------------------- RATE
 

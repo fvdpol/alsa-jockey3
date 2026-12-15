@@ -18,6 +18,8 @@ the old URBs to drain, but from then on it has to keep the pace.
 The window is short: 8 x old N x 0.2 ms. So each switch is repeated, and the
 time from hw_params to the running stream is recorded: a start that came after
 the first quarter of it leaves too few old URBs to tell, and is not counted.
+A host too slow to start within it for any switch tests nothing: the case then
+reports blocked, with the fastest start it managed, and not a failure.
 """
 
 import ctypes
@@ -86,10 +88,11 @@ def main():
             # normal; allow two for a late completion.
             limit = 2 * max(old_n, new_n) * pkt
             window_ms = 8 * old_n * pkt * 1000 / rate
-            starts, devs, missed = [], [], 0
+            starts, devs, missed, tried = [], [], 0, []
             with pcmlib.Pcm(device, stream) as pcm:
                 for _ in range(repeats):
                     start_ms, dev = one_switch(pcm, rate, old_n, new_n, silence)
+                    tried.append(start_ms)
                     if start_ms > window_ms / 4:
                         missed += 1
                         continue
@@ -101,7 +104,9 @@ def main():
                 "switch": name, "counted": len(devs), "missed_window": missed,
                 "limit_frames": limit, "over_limit": len(over),
                 "worst_frames": round(max(devs, key=abs), 1) if devs else None,
-                "start_ms_max": round(max(starts), 2) if starts else None})
+                "start_ms_max": round(max(starts), 2) if starts else None,
+                "window_quarter_ms": round(window_ms / 4, 2),
+                "fastest_start_ms": round(min(tried), 2) if tried else None})
             c.progress(f"  {name}: {len(devs)}/{repeats} in the window, "
                        f"worst {results[-1]['worst_frames']} frames (limit {limit})")
             # A single late wakeup is this host's business, not the driver's
@@ -118,7 +123,14 @@ def main():
     c.metric("worst_frames", max((abs(r["worst_frames"]) for r in results
                                   if r["counted"]), default=None))
     if not any(r["counted"] for r in results):
-        c.fail("no start came within the window, so nothing was tested")
+        # The host, not the driver: a fast enough machine is what this needs
+        fastest = min((r["fastest_start_ms"] for r in results
+                       if r["fastest_start_ms"] is not None), default=None)
+        widest = max((r["window_quarter_ms"] for r in results), default=0)
+        c.metric("fastest_start_ms", fastest)
+        c.blocked(f"this host is too slow to test it: no start came within "
+                  f"the window (at most {widest:g} ms after hw_params; the "
+                  f"fastest took {fastest} ms)")
     c.done()
 
 
