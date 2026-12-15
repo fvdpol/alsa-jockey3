@@ -909,11 +909,12 @@ static void jockey3_capture_callback(struct urb *urb)
  * responding to updates, so the limit sits below that. The idle byte is
  * returned when there is nothing to send or no budget.
  *
- * midi_lock is held across snd_rawmidi_transmit() so
- * chip->midi_out_substream cannot change under us. The order is safe because
- * the rawmidi core calls snd_rawmidi_output_trigger() without substream->lock,
- * and holding a driver lock there is the established idiom (sound/usb/midi.c
- * does it under ep->buffer_lock).
+ * The caller holds midi_lock, once for all the packets of a URB. It is held
+ * across snd_rawmidi_transmit() so chip->midi_out_substream cannot change
+ * under us. The order is safe because the rawmidi core calls
+ * snd_rawmidi_output_trigger() without substream->lock, and holding a driver
+ * lock there is the established idiom (sound/usb/midi.c does it under
+ * ep->buffer_lock).
  *
  * Called from the playback URB completion handler, so this runs in atomic
  * context.
@@ -924,7 +925,7 @@ static u8 jockey3_get_next_midi_out_byte(struct jockey3_chip *chip)
 {
 	u8 b;
 
-	guard(spinlock_irqsave)(&chip->midi_lock);
+	lockdep_assert_held(&chip->midi_lock);
 
 	/* The leaky bucket; see the kernel-doc above for the rate */
 	chip->midi_out_acc += 2500;
@@ -996,6 +997,7 @@ static void jockey3_playback_callback(struct urb *urb)
 	bool resubmit;
 	bool active = false;
 	bool stopping;
+	unsigned long flags;
 	int i, sp, ret;
 
 	atomic_dec(&urb_stream->urbs_in_flight);
@@ -1069,8 +1071,10 @@ static void jockey3_playback_callback(struct urb *urb)
 	 * leaky-bucket limiter is calibrated on @midi_rate_divisor, which
 	 * assumes exactly one call per packet interval. Calling it once
 	 * per URB instead of once per packet would silently divide MIDI
-	 * OUT throughput by the chosen N.
+	 * OUT throughput by the chosen N. The lock it needs is taken once for
+	 * the whole URB, though.
 	 */
+	spin_lock_irqsave(&chip->midi_lock, flags);
 	for (sp = 0; resubmit && sp < submit_pkts; sp++) {
 		u8 *sub = buf + sp * PLOYTEC_PKT_SIZE;
 
@@ -1081,6 +1085,7 @@ static void jockey3_playback_callback(struct urb *urb)
 		for (i = PLOYTEC_SYNC_BYTE_OFFSET + 1; i < PLOYTEC_PKT_SIZE; i++)
 			sub[i] = 0x00;
 	}
+	spin_unlock_irqrestore(&chip->midi_lock, flags);
 
 	/*
 	 * Step 2: Safe Zone. ALSA core can't free 'substream' because
