@@ -552,4 +552,15 @@ the module was in use, so it could not be unloaded. The first full run then
 began with the driver unloaded, and the runner's device recovery loaded it
 before the first hardware case. Every case reports `c0602478`.
 
-Still not run on v7: a usbfs reset with a stream running.
+**usbfs reset with a stream running** (same boot, lockdep on): `usbreset
+200c:1037` while `aplay` played to `hw:RJ3,0`. The card stayed. The audio
+paused for a fraction of a second and went on where it stopped; `aplay`
+reported one underrun ("at least 0.155 ms long") and prepared the stream again
+by itself. The kernel log has only the hub's `reset high-speed USB device`
+line: the driver logs nothing on a reset that succeeds, and lockdep reported
+nothing. This is what `pre_reset`/`post_reset` are for: an xrun, the URBs
+stopped and the device brought up again, without rebinding the driver.
+
+With this, every check in the hardware test plan above has run on v7. The
+injection module has not run on a debug kernel; it is optional, since the
+give-up path also ran for real on every power cut of `JT-AUDIO-005`.
