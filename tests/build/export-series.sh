@@ -42,7 +42,7 @@
 # v4 -- is refused outright.
 #
 # The repository commits must carry the final message, trailers included
-# (Signed-off-by, Assisted-by). This script copies them and adds nothing; a
+# (Signed-off-by). This script copies them and adds nothing; a
 # commit without a Signed-off-by is refused, which also catches a range that
 # accidentally starts one commit early and takes in the setup commit. With
 # --dry-run it is only a warning, so any stretch of main can be replayed as a
