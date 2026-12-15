@@ -494,3 +494,27 @@ module `eeb87257`.
 | `JT-RATE-005`, run `20261215T005530Z-functional` | pass, 14 checks |
 | `JT-PCM-013`, same run | Tested nothing: no start came within the first quarter of the drain window (0.45 to 3.6 ms) in 200 tries, because Python and libasound are too slow for it on this machine. Reported as a fail; it should be "blocked". |
 | F3: a direction that gave up | 16 of 16 checks; xrun after 25 ms (playback) and 15 ms (capture). Capture stalled 1.6 s after playback gave up, as on the Pi 4. |
+
+### v7 candidate on i386 (2026-12-15)
+
+The i5-6500 booted 32-bit: kernel `7.4.0-rc6-alsa-prod+` (i686, xhci),
+production config. Driver: `core` at `4a25765`, build-id `7a0e1d59`. Its code
+is the same as `262ae87`: since then only comments in `ploytec_codec.c` have
+changed. This is the 32-bit codec variant on x86. The suite came from main at
+`a9a7708`, with both fixes made after the Pi 1 run.
+
+| What | Result |
+|---|---|
+| `functional` profile, run `20261215T013225Z-functional` | 24 pass, 1 pass with xruns, 5 skip (build cases, KUnit), 7 left for a human. Nothing unclassified, and nothing unexpected in the kernel log. |
+| `JT-PCM-013` | pass. Worst 81 frames playback and 65 capture (limit 160). Every switch counted 20 of 20 starts, and the fastest start took 0.11 to 0.13 ms. |
+| `JT-RATE-005` | pass, 14 checks |
+| `JT-RATE-001` | 100 rate changes, no stalls, no resets. Every judged measurement was within 0.7% (ratios 0.993 to 1.001). Two capture measurements, at 96 kHz and 88.2 kHz, each had one xrun in steady state. They were left unjudged, as the fix made after the Pi 1 run now does. |
+| `JT-PCM-010` | 9 of 9 sizes free of xruns in each direction (the Pi 4 had 7 of 9 for capture) |
+| `JT-PM-001` | Suspend to S3 and resume: pass. The kernel log shows nothing from the driver. This case is disabled on the Pis, so this was the first suspend test of v7. |
+| `JT-AUDIO-005` | 3 power cycles while streaming, audio back each time. Each cut made all three directions give up after 8 `-EPROTO` errors before the disconnect arrived, as on the Pi 4. |
+
+An earlier run, `20261215T012207Z-functional`, failed 15 cases at opening the
+card. That was the host: the user was not in the `audio` group on the 32-bit
+install, and the driver log was clean.
+
+Still not run on v7: a debug kernel with lockdep, and a usbfs reset.
