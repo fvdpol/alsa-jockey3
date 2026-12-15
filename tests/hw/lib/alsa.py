@@ -223,6 +223,7 @@ class watch_pcm(threading.Thread):
         self._stop_event = threading.Event()
         self.samples = 0
         self.xruns = 0
+        self.xrun_times = []       # time.monotonic() at which each was seen
         self.avail_max = 0
         self.saw_open = False
         self.trace = []            # (time.monotonic(), hw_ptr)
@@ -240,7 +241,10 @@ class watch_pcm(threading.Thread):
                 self.saw_open = True
                 self.samples += 1
                 self.state = st.get("state")
-                self.xruns = max(self.xruns, st.get("xruns", 0))
+                seen = st.get("xruns", 0)
+                if seen > self.xruns:
+                    self.xrun_times += [time.monotonic()] * (seen - self.xruns)
+                    self.xruns = seen
                 self.avail_max = max(self.avail_max, st.get("avail_max", 0))
                 if "hw_ptr" in st:
                     # Timestamped here rather than from the file: the kernel's

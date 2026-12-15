@@ -96,6 +96,12 @@ A pointer that stops and resumes is a STALL, not a slow clock, and is reported
 as one. Averaging a 1.5 s plateau into a 4 s window reads 37% slow, which would
 file the fault this driver has under the fault it does not.
 
+An xrun in steady state means the host did not keep up, and a host that falls
+behind also samples the pointer late: a Raspberry Pi 1 once read 38660 Hz for
+a 44100 Hz stream, around two playback underruns, from a device that can only
+run at its four rates. Such a measurement gets no rate verdict. It is counted
+as unmeasurable, and the xrun is reported as what it is.
+
 Stall counts and reset-completion delays come from the kernel log and are
 classified by the runner, not here. This case's job is to provoke the
 transitions, attribute each driver message to the change that caused it, and
@@ -310,6 +316,7 @@ class Steady(NamedTuple):
     pr: object                 # alsa.PointerRate
     xruns: int
     hw_params: dict
+    starved: int               # xruns after steady state began: no rate verdict
 
 
 class Change(NamedTuple):
@@ -615,6 +622,18 @@ def sweep_blind_spots(order, tol):
         if abs(prev / new - 1.0) <= tol:
             bad.append((prev, new, round(abs(prev / new - 1.0), 3)))
     return bad
+
+
+def xruns_in_steady(watch, pr, ref, settle_s):
+    """How many of a watcher's xruns came after the stream reached steady state.
+
+    Those are the ones that disturb the rate measurement. One during start-up,
+    before the pointer has moved for settle_s, is outside the window anyway.
+    """
+    if ref is None or pr.first_motion_s is None:
+        return 0
+    steady_from = ref + pr.first_motion_s + settle_s
+    return sum(1 for t in getattr(watch, "xrun_times", ()) if t >= steady_from)
 
 
 def rate_ratio(observed, expected):
@@ -1005,10 +1024,14 @@ def main():
                 # the device's own hardware pointer, taken in steady state.
                 pr = alsa.pointer_rate(cap_watch.trace, cap_ref, settle_s,
                                        plateau_s, steady_min_s)
+                cap_starved = xruns_in_steady(cap_watch, pr, cap_ref, settle_s)
                 steady.append(Steady(changes, rate, "capture", pr,
-                                     cap_watch.xruns, cap_watch.hw_params))
+                                     cap_watch.xruns, cap_watch.hw_params,
+                                     cap_starved))
                 steady_ratio = rate_ratio(pr.hz, rate)
-                if verdict == "live" and steady_ratio is not None \
+                if cap_starved:
+                    pass        # no rate verdict; see the module docstring
+                elif verdict == "live" and steady_ratio is not None \
                         and abs(steady_ratio - 1.0) > steady_tol:
                     verdict = "wrongrate"
                     detail = (f"the hardware pointer moved {pr.frames} frames "
@@ -1046,14 +1069,18 @@ def main():
             pb_watch.stop()
             ppr = alsa.pointer_rate(pb_watch.trace, pb_ref, settle_s,
                                     plateau_s, steady_min_s)
+            pb_starved = xruns_in_steady(pb_watch, ppr, pb_ref, settle_s)
             steady.append(Steady(changes, rate, "playback", ppr,
-                                 pb_watch.xruns, pb_watch.hw_params))
+                                 pb_watch.xruns, pb_watch.hw_params,
+                                 pb_starved))
             pb_steady_ratio = rate_ratio(ppr.hz, rate)
             play_ratio = rate_ratio(played_s, seconds)
             play_ratios.append((changes, rate, play_ratio))
             if rc != 0:
                 failures += 1
                 bad.append((rate, rc, err))
+            elif pb_starved:
+                pass            # no rate verdict; see the module docstring
             elif pb_steady_ratio is not None:
                 # The pointer is the measurement whenever there is one; the
                 # elapsed-time ratio stays recorded as a cross-check but no
@@ -1178,7 +1205,12 @@ def main():
         c.metric(f"startup_s_{tag}", s.pr.first_motion_s)
         ratio = rate_ratio(s.pr.hz, s.rate)
         c.metric(f"steady_ratio_{tag}", ratio)
-        if ratio is None:
+        if s.starved:
+            unmeasured[s.direction] += 1
+            c.metric(f"steady_unmeasured_{tag}",
+                     f"{s.starved} xrun(s) in steady state, so the host did "
+                     f"not keep up and the rate is not judged")
+        elif ratio is None:
             unmeasured[s.direction] += 1
             c.metric(f"steady_unmeasured_{tag}", s.pr.reason)
         else:

@@ -1380,7 +1380,7 @@ def test_privilege_boundary():
 # What the stubbed streams pretend the hardware is doing. Set by the fake
 # aplay/arecord, read by the fake watcher when it is stopped -- which is the
 # real order of events, so the fake trace describes the stream that just ran.
-CLOCK = {"rate": 48000, "scale": 1.0, "plateau": 0.0}
+CLOCK = {"rate": 48000, "scale": 1.0, "plateau": 0.0, "xrun": False}
 
 
 class FakeWatch:
@@ -1394,6 +1394,7 @@ class FakeWatch:
     def __init__(self, index, pcm="pcm0p", sub="sub0", interval=0.02):
         self.pcm, self.interval = pcm, interval
         self.trace, self.xruns, self.avail_max = [], 0, 0
+        self.xrun_times = []
         self.hw_params = {}
         self.state = None
         self._t0 = None
@@ -1412,6 +1413,9 @@ class FakeWatch:
         # A plateau in the middle, when asked for: the pointer stops and then
         # resumes, which is what a stall looks like from here.
         hold_at = self._t0 + startup + 1.8
+        # An xrun in steady state, when asked for: the host fell behind
+        if CLOCK["xrun"]:
+            self.xruns, self.xrun_times = 1, [hold_at]
         while t <= end:
             self.trace.append((t, ptr))
             if not (CLOCK["plateau"] and
@@ -1629,6 +1633,24 @@ def test_rate_change_case_runs():
     check(not stalled.fails,
           "and is NOT reported as a wrong clock -- the rate is measured "
           "around the plateau, not through it", str(stalled.fails[:1]))
+
+    # A host that falls behind: an xrun in steady state, and a pointer that
+    # reads 12% slow around it. Not a clock fault, and not judged as one.
+    CLOCK["scale"], CLOCK["xrun"] = 0.877, True
+    try:
+        starved = run({"iterations_per_run": 1, "seconds_per_rate": 4}, "live")
+    finally:
+        CLOCK["scale"], CLOCK["xrun"] = 1.0, False
+    check(not starved.fails,
+          "a slow reading around an xrun in steady state is not a clock fault",
+          str(starved.fails[:1]))
+    check(starved.metrics.get("steady_unmeasured_playback") == 4
+          and starved.metrics.get("steady_unmeasured_capture") == 4,
+          "it is counted as unmeasurable instead",
+          str({k: v for k, v in starved.metrics.items()
+               if k.startswith("steady_unmeasured_") and k.count("_") == 2}))
+    check(starved.metrics.get("xruns") == 8,
+          "and the xruns are still reported", str(starved.metrics.get("xruns")))
 
     # Stalls are attributed to the change that caused them, not just totalled.
     attr = run({"iterations_per_run": 1, "seconds_per_rate": 1}, "live")
