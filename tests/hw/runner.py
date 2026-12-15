@@ -822,9 +822,13 @@ def preflight(target_name, target_spec, plan, args):
     """Report what stands between here and a real run, all at once.
 
     Deliberately not fail-fast: finding out about three missing packages one
-    run at a time is how an evening disappears.
+    run at a time is how an evening disappears. The problems in fatal are
+    also in problems; they stop a real run before its first case, because
+    every case would fail and an unattended run would only find out at the
+    end.
     """
     problems = []
+    fatal = []
     card, cid = alsa.find_card()
     # Only complain about hardware when something in the plan wants it. A
     # build-only run on the build host is not missing anything by not having a
@@ -840,6 +844,11 @@ def preflight(target_name, target_spec, plan, args):
                     f"-- re-run `sudo tests/hw/priv/install.sh`")
         if card is None:
             problems.append("no Jockey 3 card found in /proc/asound")
+        else:
+            denied = alsa.device_access_problem(card)
+            if denied:
+                problems.append(denied)
+                fatal.append(denied)
         buf = env.log_buf_len()
         if buf is not None and buf < LOG_BUF_LEN_MIN:
             problems.append(
@@ -872,7 +881,7 @@ def preflight(target_name, target_spec, plan, args):
     missing = alsa.missing_tools(sorted(needed))
     if missing:
         problems.append("missing tools: " + ", ".join(missing))
-    return card, cid, problems
+    return card, cid, problems, fatal
 
 
 def main():
@@ -988,7 +997,8 @@ def main():
 
     caps, cap_detail = capabilities.resolve(attended=not args.unattended)
 
-    card, cid, problems = preflight(target_name, target_spec, plan, args)
+    card, cid, problems, fatal = preflight(target_name, target_spec, plan,
+                                           args)
     problems = target_problems + problems
     problems += env.verify_target(target_spec, kernel)
     if cap_detail.get("_note"):
@@ -1063,6 +1073,11 @@ def main():
 
     if args.dry_run:
         return 0
+
+    if fatal:
+        for p in fatal:
+            print(f"error: not starting: {p}", file=sys.stderr)
+        return 3
 
     if not recorded:
         print("nothing to run", file=sys.stderr)

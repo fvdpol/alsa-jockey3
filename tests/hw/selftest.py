@@ -2362,6 +2362,41 @@ def test_log_buf_len():
           "documents (log_buf_len=4M)", runner.LOG_BUF_LEN_MIN)
 
 
+def test_device_access():
+    """A user who cannot open /dev/snd must hear so before the first case.
+
+    2026-12-15: an unattended run on the 32-bit install failed 15 cases with
+    "Cannot get card index" because the user was not in the audio group.
+    """
+    print("\ndevice node access")
+    with tempfile.TemporaryDirectory() as d:
+        for name in ("controlC1", "pcmC1D0p", "pcmC1D0c", "midiC1D0",
+                     "controlC0", "pcmC0D0p"):
+            open(os.path.join(d, name), "w").close()
+            os.chmod(os.path.join(d, name), 0o600)
+        check(alsa.device_access_problem(1, d) is None,
+              "nodes the user can read and write raise nothing")
+        if os.geteuid() != 0:
+            os.chmod(os.path.join(d, "pcmC1D0c"), 0o000)
+            os.chmod(os.path.join(d, "controlC0"), 0o000)
+            why = alsa.device_access_problem(1, d) or ""
+            check("pcmC1D0c" in why and "controlC0" not in why,
+                  "a node of this card that is closed to the user is named, "
+                  "another card's is not", why)
+    hint = alsa.access_hint("frank", "audio", group_rw=True,
+                            in_group_now=False, in_group_db=False)
+    check("usermod -aG audio frank" in hint,
+          "not in the group: the hint names the group the nodes have", hint)
+    hint = alsa.access_hint("frank", "audio", group_rw=True,
+                            in_group_now=False, in_group_db=True)
+    check("log in again" in hint and "usermod" not in hint,
+          "in the group but not in this login: log in again", hint)
+    hint = alsa.access_hint("frank", "audio", group_rw=False,
+                            in_group_now=False, in_group_db=False)
+    check("usermod" not in hint,
+          "a node without group access gets no group advice", hint)
+
+
 def main():
     rules = load(os.path.join("lib", "rules.yaml"))
     catalog = load("catalog.yaml")
@@ -2399,6 +2434,7 @@ def main():
     test_soak_restart_policy()
     test_restart_timing()
     test_log_buf_len()
+    test_device_access()
     test_pointer_rate()
     test_param_overrides()
 

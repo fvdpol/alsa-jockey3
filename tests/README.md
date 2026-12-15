@@ -177,8 +177,8 @@ in five minutes ago.
 
 ### Test machine prerequisites
 
-Beyond `priv/install.sh`, one boot-time setting matters and is easy to miss
-because nothing fails loudly when it is wrong — cases just run with degraded
+Beyond `priv/install.sh`, two settings matter. The first is easy to miss
+because nothing fails loudly when it is wrong: cases just run with degraded
 diagnostics.
 
 **`log_buf_len=4M` on the kernel command line.** The stock printk ring buffer
@@ -197,7 +197,18 @@ it to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` (then
 `/boot/firmware/cmdline.txt` on a Raspberry Pi, and reboot. Verify with
 `cat /proc/cmdline | grep -o 'log_buf_len=[^ ]*'` after the reboot.
 
-This is a property of the physical test machine, not of a kernel build, so it
+**Access to `/dev/snd` for the user who runs the suite.** Cases run as the
+ordinary user, not as root. On Debian and most other distributions the sound
+device nodes are `root:audio`, mode 660, so that user must be in the group
+that owns them (`sudo usermod -aG audio <user>`, then log in again). A local
+desktop login may get access through a logind ACL without the group; an ssh
+login does not. `runner.py` checks this before the first case and refuses to
+start a run without it, naming the nodes and their group. Without the check,
+every case that opens the card failed with "Cannot get card index", which
+says nothing about permissions (the 32-bit install of `alsa-test`,
+2026-12-15).
+
+The log buffer size is a property of the physical test machine, not of a kernel build, so it
 is not part of any `tests/configs/*.config` and is not something
 `derive-prod.sh` touches — it has to be set once per machine and survives
 across every kernel it boots.

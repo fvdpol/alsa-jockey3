@@ -72,6 +72,85 @@ def control_is_live(index):
     return True
 
 
+def device_access_problem(index, dev_dir="/dev/snd"):
+    """Say why this user cannot open the card's device nodes, or None.
+
+    The runner runs its cases as the ordinary user, and without read/write
+    access to /dev/snd every case that opens the card fails with a message
+    about the card, not about permissions. That happened on 2026-12-15: the
+    32-bit install of alsa-test had nobody in the audio group, and an
+    unattended run failed 15 cases with "Cannot get card index".
+
+    access() is the kernel's own answer, ACLs included, so a desktop session
+    that logind gives access to through an ACL passes without any group.
+    Which group owns the nodes differs between distributions ("audio" on
+    Debian and most others), so the hint names the group the nodes really
+    have.
+    """
+    nodes = [os.path.join(dev_dir, f"controlC{index}")]
+    nodes += sorted(glob.glob(os.path.join(dev_dir, f"*C{index}D*")))
+    denied = [p for p in nodes
+              if os.path.exists(p) and not os.access(p, os.R_OK | os.W_OK)]
+    if not denied:
+        return None
+    st = os.stat(denied[0])
+    user = _user_name(os.getuid())
+    group = _group_name(st.st_gid)
+    names = ", ".join(os.path.basename(p) for p in denied)
+    why = (f"user {user} cannot open {names} "
+           f"({_user_name(st.st_uid)}:{group}, mode {st.st_mode & 0o777:o}), "
+           f"so every case that opens the card would fail")
+    return why + access_hint(user, group,
+                             group_rw=(st.st_mode & 0o060) == 0o060,
+                             in_group_now=st.st_gid in os.getgroups(),
+                             in_group_db=_in_group_db(user, st.st_gid))
+
+
+def access_hint(user, group, group_rw, in_group_now, in_group_db):
+    """The advice part of device_access_problem(), separate for the selftest."""
+    if not group_rw:
+        return (": the nodes do not give their group read/write access, so "
+                "check the udev rules for sound devices")
+    if in_group_now:
+        return (f": {user} is in group {group} already, so an ACL or a "
+                f"security module denies it")
+    if in_group_db:
+        return (f": {user} is in group {group}, but this login started "
+                f"before that; log in again")
+    return (f": add {user} to the group that owns them "
+            f"(sudo usermod -aG {group} {user}), then log in again. A local "
+            f"desktop login may get access through an ACL instead, but an "
+            f"ssh login does not")
+
+
+def _user_name(uid):
+    import pwd
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def _group_name(gid):
+    import grp
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _in_group_db(user, gid):
+    """Is user in group gid by the group database, as a new login would be?"""
+    import grp
+    import pwd
+    try:
+        if pwd.getpwnam(user).pw_gid == gid:
+            return True
+        return user in grp.getgrgid(gid).gr_mem
+    except KeyError:
+        return False
+
+
 def wait_for_card_live(index, timeout=10.0, poll=0.5):
     """Block until control_is_live(index), or timeout expires.
 
