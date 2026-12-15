@@ -434,3 +434,50 @@ MIDI input worked.
   (this is not a build host).
 
 Not yet run: the injection module on the debug kernel, a usbfs reset.
+
+### v7 candidate on the Raspberry Pi 4 (2026-12-14)
+
+Same kernel `7.4.0-rc6-alsa-prod-rpi-v8`, production config. Driver: `core` at
+`262ae87` (the fixes for the public Sashiko review of v6, F1-F11, plus the
+codec changes), build-id `1d71e6af`; injection module `ac1627bc`
+(`test/core-v7-injection`).
+
+| What | Module | Result |
+|---|---|---|
+| `JT-PCM-013`, `JT-RATE-005` on v6 | `fea2678f` | Both fail, as they should: the pointer off by up to 519 frames after an N switch (limit 160), and the open stream not following the held rate. Run `20261214T221114Z-functional`. |
+| The same two on v7 | `1d71e6af` | Both pass: worst 88 frames playback, 65 capture; 14 rate checks. Run `20261214T225058Z-functional`. |
+| `functional` profile | `1d71e6af` | 30 pass, 7 skip (suspend, build cases, KUnit), nothing unclassified. Run `20261214T225313Z-functional`. |
+| `JT-RATE-004` | `1d71e6af` | 6 power-cut cycles, the card back each time. Run `20261214T235335Z-functional`. |
+| F3: a direction that gave up | `ac1627bc` | 16 of 16 checks, see below. |
+
+`JT-PCM-010` had 7 of 9 capture sizes free of xruns, against 8 on v6; this
+machine has had 6 to 8 since August. The one here was at 16 frames per period.
+
+The F3 check is `tests/codec/build/inject/giveup_test.py` in main's checkout,
+git-ignored and not part of the suite: it makes every URB of one direction fail
+with `-EPROTO` through `inject_stall`. For each direction:
+
+- a running stream gets its xrun after 12 to 15 ms, when the direction gives up
+  (v6 waited for the next tick, up to 2 s);
+- prepare then fails with `EIO` at once, 3 s later, and 3 s after the fault is
+  switched off again;
+- a stream prepared before the fault cannot start (`EIO`); v6 started it, and
+  it hung;
+- a rate change brings the direction back.
+
+A first run reported a failure for the start on playback; that was the script.
+A write that starts the stream returns the frames it copied even when the start
+fails (`__snd_pcm_lib_xfer()`), so the error never reached it. The stream did
+not run.
+
+**Found on the way: playback giving up takes capture with it.** In both runs,
+1.8 s after playback gave up, the stall check reported `Capture stream stalled`,
+although only playback had the fault. With a tick every second, capture stopped
+within 0.8 s of the give-up. The device stops sending capture data
+when the playback stream stops, which fits the earlier finding that the
+playback stream drives the device's state machine for capture
+(`re/jockey3_hardware.md`, the open hypothesis of 2026-10-21). That is what the stall check is
+for, and a rate change restarted both. It means one more way to reach a capture
+stall in the field: any playback failure that ends the playback ring.
+
+Not run on v7: a debug kernel with lockdep, a usbfs reset, the Pi 1 and i386.
