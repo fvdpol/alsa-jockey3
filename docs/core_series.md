@@ -518,3 +518,38 @@ card. That was the host: the user was not in the `audio` group on the 32-bit
 install, and the driver log was clean.
 
 Still not run on v7: a debug kernel with lockdep, and a usbfs reset.
+
+### v7 candidate on the notebook, debug kernel with lockdep (2026-12-15)
+
+Dell Latitude 5540 (i7-1370P), docked, debug kernel `7.4.0-rc6-alsa-debug+ #8`
+(KASAN, lockdep with the larger tables, kmemleak), booted with
+`acpiphp.disable=1`. Driver: the same code as on the other machines, build-id
+`c0602478`.
+
+| What | Result |
+|---|---|
+| `functional` profile, run `20261215T194239Z-functional` | 30 pass, 6 skip, 1 fail. The fail is `JT-PM-001`: the mouse woke the machine after 1 s. |
+| `JT-PM-001` again, run `20261215T201023Z-functional` | pass: slept 9.3 s in s2idle, no driver message on resume |
+| Manual cases, `dmesg-manual.txt` in the first run's folder | Suspend during playback (`JT-PM-002`): 25 s in s2idle, no driver message. Unplug during playback (`JT-HOTPLUG-001`): the expected `-71` and `-108` URB lines, as in the 12-14 run. Replug (`JT-HOTPLUG-002`): the card came back. |
+| lockdep | No report in the whole boot's log, and `debug_locks` was still 1 after the manual cases, so lockdep was on for all of it. |
+| KASAN | No report. |
+| kmemleak | 6 suspects, 56 bytes each: ACPI parser objects from the `_DSM` call in `iwlwifi`'s probe, which ran at 95 s, beside the driver's load. None mentions the driver. The same as in the 12-13 and 12-14 runs on this machine (`kmemleak.txt`). |
+
+Within the profile:
+
+- `JT-RATE-001`: 100 changes, no stall. `JT-RATE-005` passes.
+- `JT-PCM-013` passes, but this kernel is too slow for the switches from N 1 and
+  2 to 8: no start came within the window there (0 of 20 counted, both
+  directions). The other switches were counted; i386 and the Pi 4 covered all
+  ten.
+- `JT-PCM-010` playback at 10 frames per period had 574 xruns, the debug
+  kernel's speed at the smallest period. The case reports it as information.
+- `JT-AUDIO-005`: 3 power cuts while streaming; every direction gave up after
+  8 errors, and the audio came back each time.
+
+An earlier start, `20261215T194215Z-functional`, stopped at `JT-PROBE-001`:
+the module was in use, so it could not be unloaded. The first full run then
+began with the driver unloaded, and the runner's device recovery loaded it
+before the first hardware case. Every case reports `c0602478`.
+
+Still not run on v7: a usbfs reset with a stream running.
