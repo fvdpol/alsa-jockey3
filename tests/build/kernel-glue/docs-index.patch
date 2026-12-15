@@ -11,11 +11,11 @@ index e68bbb13c384..7afea6fa88bf 100644
 diff --git a/MAINTAINERS b/MAINTAINERS
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -23064,6 +23064,7 @@ M:	Frank van de Pol <fvdpol@gmail.com>
+@@ -23073,6 +23073,7 @@ M:	Frank van de Pol <fvdpol@gmail.com>
  L:	linux-sound@vger.kernel.org
  S:	Maintained
  W:	https://github.com/fvdpol/alsa-jockey3
 +F:	Documentation/sound/cards/jockey3.rst
  F:	sound/usb/jockey3/
  
- REGISTER MAP ABSTRACTION
+ REMOTE PROCESSOR (REMOTEPROC) SUBSYSTEM
