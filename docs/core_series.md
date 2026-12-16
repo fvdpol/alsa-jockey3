@@ -564,3 +564,39 @@ stopped and the device brought up again, without rebinding the driver.
 With this, every check in the hardware test plan above has run on v7. The
 injection module has not run on a debug kernel; it is optional, since the
 give-up path also ran for real on every power cut of `JT-AUDIO-005`.
+
+### Sashiko fixes A and B on the notebook, debug kernel with lockdep (2026-12-15)
+
+Two changes after the run above, both from the public Sashiko review of v6:
+an idle playback URB is filled with silence after the stream lock is dropped
+(38e9389, folded into patch 3), and `midi_lock` is taken once per playback URB
+instead of once per packet, with `lockdep_assert_held()` in the byte helper
+(3a44bf9, folded into patch 10). Driver at 3a44bf9, build-id `44eba37e`, built
+through the kernel test branch commit `fa88d6c51e96`. Same machine and the same
+boot of debug kernel #8 as the run above.
+
+| What | Result |
+|---|---|
+| `functional` profile, attended, run `20261216T000814Z-functional` | 31 pass, 6 skip (build host cases, and `JT-AUDIO-003`, disabled on this target), no fail. The manual cases were done in the same run: `JT-AUDIO-001`, `JT-PM-002`, `JT-HOTPLUG-001`, `JT-HOTPLUG-002`. |
+| `JT-MIDI-007`, run `20261216T003529Z-functional` | pass: 30 min of MIDI OUT, 4,045,824 bytes, 2247.5 B/s, no write failure, no URB stall. The 09-22 run gave 2247.6 B/s with the same byte count. |
+| lockdep | No report in the whole boot's log, and `debug_locks` was still 1 at the end. The new `lockdep_assert_held()` ran on every MIDI byte sent. |
+| KASAN | No report. |
+| kmemleak | The same 6 `iwlwifi` ACPI suspects as in the run above, from 15:55, before either run. |
+
+Within the profile:
+
+- `JT-MIDI-004`: 2495 to 2497 B/s at all four rates, no write failure, no URB
+  stall. The run above gave the same numbers.
+- `JT-MIDI-001` and `JT-MIDI-002` pass: controller events came in, and the
+  LEDs followed what was sent.
+- `JT-RATE-001`: 100 changes, no failure.
+- `JT-PCM-013` and `JT-PCM-010`: the same pattern as in the run above. This
+  kernel is too slow for the switches from N 1 and 2 to 8 to be counted, and
+  playback at 10 frames per period has xruns (944 this time).
+- `JT-AUDIO-005`: 3 power cuts while streaming, and the audio came back each
+  time. The `-71` URB lines in the log come from these cuts.
+
+The manual unplug gave the expected `-71` and `-108` URB lines, and on replug
+the card came back. Suspend during playback (`JT-PM-002`) left no driver
+message. The `usb 3-2.1.3.1.2` enumeration errors in the log come from another
+device on the dock.
